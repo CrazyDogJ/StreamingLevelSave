@@ -1,4 +1,4 @@
-﻿// Fill out your copyright notice in the Description page of Project Settings.
+// Fill out your copyright notice in the Description page of Project Settings.
 
 #pragma once
 
@@ -43,6 +43,9 @@ public:
 	
 	UFUNCTION(BlueprintCallable, Category = "Streaming Level Save")
 	void SequenceFinish();
+
+	UFUNCTION(BlueprintCallable, Category = "Streaming Level Save")
+	void SequenceFailed();
 	
 	// Event that you should begin serialize datas to SaveGamePaths.
 	UFUNCTION(BlueprintImplementableEvent, Category = "Streaming Level Save")
@@ -61,8 +64,7 @@ public:
 	UFUNCTION(BlueprintNativeEvent, Category = "Streaming Level Save")
 	bool CheckSaveFileNameValid(const FString& SlotName) const;
 
-	void CopyTempFilesToSavePath() const;
-	void CopySaveFilesToTempPath() const;
+
 
 	void SetSubsystem(UStreamingLevelSaveSubsystem* InSubsystem) { Subsystem = InSubsystem; }
 	

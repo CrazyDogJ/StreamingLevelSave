@@ -1,11 +1,27 @@
-﻿#include "StreamingLevelSaveLibrary.h"
+#include "StreamingLevelSaveLibrary.h"
 
 #include "StreamingLevelSaveInterface.h"
 #include "StreamingLevelSaveSettings.h"
+#include "StreamingLevelSaveFiles.h"
+#include "StreamingLevelSaveSubsystem.h"
+#include "WorldPartition/ActorInstanceGuids.h"
+#include "WorldPartition/WorldPartitionRuntimeCell.h"
+#include "Misc/PackageName.h"
+
+bool UStreamingLevelSaveLibrary::IsSafePathSegment(const FString& Value)
+{
+	if (Value.IsEmpty() || Value.Len() > 180 || Value.StartsWith(TEXT(".")) || Value.EndsWith(TEXT(".")) ||
+		Value != Value.TrimStartAndEnd() || Value != FPaths::MakeValidFileName(Value) ||
+		Value.Contains(TEXT("/")) || Value.Contains(TEXT("\\")) || Value.Contains(TEXT(":"))) return false;
+	const FString Device = Value.Left(Value.Find(TEXT(".")) == INDEX_NONE ? Value.Len() : Value.Find(TEXT("."))).ToUpper();
+	return Device != TEXT("CON") && Device != TEXT("PRN") && Device != TEXT("AUX") && Device != TEXT("NUL") &&
+		!(Device.Len() == 4 && (Device.StartsWith(TEXT("COM")) || Device.StartsWith(TEXT("LPT"))) && FChar::IsDigit(Device[3]));
+}
 
 FString UStreamingLevelSaveLibrary::GetTempFileFolder()
 {
-	return FPaths::ProjectSavedDir() + "SaveGames/" + UStreamingLevelSaveSettings::GetTempFileFolder();
+	const FString Configured = UStreamingLevelSaveSettings::GetTempFileFolder();
+	return FPaths::ProjectSavedDir() / TEXT("StreamingLevelSave") / (IsSafePathSegment(Configured) ? Configured : TEXT("TempLevels"));
 }
 
 FString UStreamingLevelSaveLibrary::GetTempFileDir()
@@ -15,33 +31,23 @@ FString UStreamingLevelSaveLibrary::GetTempFileDir()
 
 FString UStreamingLevelSaveLibrary::MakeTempFilePath(const FString& TempFileName)
 {
-	return GetTempFileDir() + TempFileName + ".sav";
+	return IsSafePathSegment(TempFileName) ? GetTempFileDir() + TempFileName + ".sav" : FString();
 }
 
 FString UStreamingLevelSaveLibrary::MakeSaveGameFolder(FString SaveGameName)
 {
-	return FPaths::ProjectSavedDir() + "SaveGames/" + SaveGameName;
+	return IsSafePathSegment(SaveGameName) ? FPaths::ProjectSavedDir() / TEXT("SaveGames") / SaveGameName : FString();
 }
 
 FString UStreamingLevelSaveLibrary::MakeSaveGameDir(FString SaveGameName)
 {
-	return MakeSaveGameFolder(SaveGameName) + "/";
+	const FString Path = MakeSaveGameFolder(SaveGameName);
+	return Path.IsEmpty() ? FString() : Path + TEXT("/");
 }
 
 FString UStreamingLevelSaveLibrary::GetLevelName(const FString& PackageName)
 {
-	// Detect what level an object originated from
-	// GetLevel()->GetName / GetFName() returns "PersistentLevel" all the time
-	// GetLevel()->GetPathName returns e.g. /Game/Maps/[UEDPIE_0_]TestAdventureMap.TestAdventureMap:PersistentLevel
-	// Outer is "PersistentLevel"
-	// Outermost is "/Game/Maps/[UEDPIE_0_]TestAdventureStream0" so that's what we want
-	// Note that using Actor->GetOutermost() with WorldPartition will return some wrapper object.
-	FString LevelName;
-	PackageName.Split("/", nullptr, &LevelName, ESearchCase::CaseSensitive, ESearchDir::FromEnd);
-	// Strip off PIE prefix, "UEDPIE_N_" where N is a number
-	if (LevelName.StartsWith("UEDPIE_"))
-		LevelName = LevelName.Right(LevelName.Len() - 9);
-	return LevelName;
+	return FPackageName::GetShortName(UWorld::RemovePIEPrefix(PackageName));
 }
 
 FString UStreamingLevelSaveLibrary::GetLevelName(const ULevel* Level)
@@ -50,7 +56,14 @@ FString UStreamingLevelSaveLibrary::GetLevelName(const ULevel* Level)
 	
 	if (const auto OuterMost = Level->GetOutermost())
 	{
-		return GetLevelName(OuterMost->GetName());
+		const UWorld* World = Level->GetWorld();
+		const FString WorldPackage = World ? UWorld::RemovePIEPrefix(World->GetOutermost()->GetName()) : FString();
+		FString Identity = UWorld::RemovePIEPrefix(OuterMost->GetName());
+		if (const auto* Cell = Cast<UWorldPartitionRuntimeCell>(Level->GetWorldPartitionRuntimeCell()); Cell && Cell->GetGuid().IsValid())
+		{
+			Identity = Cell->GetGuid().ToString() + FActorInstanceGuid::GetLevelInstanceGuid(const_cast<ULevel*>(Level)).ToString();
+		}
+		return FGuid::NewDeterministicGuid(WorldPackage + TEXT("|") + Identity).ToString();
 	}
 
 	return FString();
@@ -71,12 +84,15 @@ bool UStreamingLevelSaveLibrary::IsRuntimeObject(const UObject* InObject)
 
 bool UStreamingLevelSaveLibrary::IsSaveInterfaceObject(const UObject* Object, FGuid& OutId)
 {
-	if (!Object) return false;
+	OutId.Invalidate();
+	if (!IsValid(Object)) return false;
 
 	if (Object->Implements<UStreamingLevelSaveInterface>())
 	{
 		// Check id if not runtime object.
 		OutId = IStreamingLevelSaveInterface::Execute_GetIdentityGuid(Object);
+		if (!OutId.IsValid())
+			UE_LOG(LogTemp, Warning, TEXT("StreamingLevelSave: invalid identity on %s"), *Object->GetPathName());
 		return OutId.IsValid();
 	}
 	
@@ -90,19 +106,13 @@ FObjectDefaultSaveData UStreamingLevelSaveLibrary::GetObjectDefaultSaveData(UObj
 
 ULevel* UStreamingLevelSaveLibrary::GetAssociateLevelDefault(const AActor* Actor)
 {
-	if (!Actor)
+	if (!Actor) return nullptr;
+	if (IsRuntimeObject(Actor) && Actor->GetGameInstance())
 	{
-		return nullptr;
+		if (const auto* Sub = Actor->GetGameInstance()->GetSubsystem<UStreamingLevelSaveSubsystem>())
+			return const_cast<ULevel*>(Sub->GetRuntimeLevel(Actor));
 	}
-	
-	// Persistent actor
-	if (Actor->HasAnyFlags(RF_WasLoaded))
-	{
-		return Actor->GetLevel();
-	}
-
-	// No WP, use current persistent level.
-	return Actor->GetWorld()->GetCurrentLevel();
+	return Actor->GetLevel();
 }
 
 void UStreamingLevelSaveLibrary::InitGuidFromString(FString String, FGuid& Guid)
@@ -112,32 +122,17 @@ void UStreamingLevelSaveLibrary::InitGuidFromString(FString String, FGuid& Guid)
 
 FGuid UStreamingLevelSaveLibrary::GetIdentityGuidInternal(const UObject* Object)
 {
-	if (!Object) return FGuid();
-	
-	FGuid Guid;
-	if (IsRuntimeObject(Object))
-	{
-		// If runtime component using name.
-		if (const auto Comp = Cast<UActorComponent>(Object))
-		{
-			InitGuidFromString(Comp->GetName(), Guid);
-			return Guid;
-		}
-		// No matter just a valid guid :D
-		if (const auto Actor = Cast<AActor>(Object))
-		{
-			InitGuidFromString(Actor->GetName(), Guid);
-			return Guid;
-		}
-	}
-	else
-	{
-		// Persistent actor/component using path name as guid.
-		InitGuidFromString(Object->GetPathName(), Guid);
-		return Guid;
-	}
+	if (!IsValid(Object)) return {};
+	const UActorComponent* Component = Cast<UActorComponent>(Object);
+	const AActor* Actor = Component ? Component->GetOwner() : Cast<AActor>(Object);
+	if (!Actor) return {};
+	if (IsRuntimeObject(Actor))
+		return FGuid::NewDeterministicGuid(Component ? Component->GetPathName(Actor) : Actor->GetName());
 
-	return Guid;
+	const FGuid PlacedId = FActorInstanceGuid::GetActorInstanceGuid(*Actor);
+	if (PlacedId.IsValid())
+		return Component ? FGuid::NewDeterministicGuid(PlacedId.ToString() + TEXT("/") + Component->GetPathName(Actor)) : PlacedId;
+	return FGuid::NewDeterministicGuid(GetLevelName(Actor->GetLevel()) + TEXT("/") + Object->GetPathName(Actor->GetLevel()));
 }
 
 FInstancedStruct UStreamingLevelSaveLibrary::GetSaveDataInternal(UObject* Object)
@@ -180,40 +175,32 @@ bool UStreamingLevelSaveLibrary::IsDirectoryExistInSaveGame(const FString Direct
 {
 	IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
 	const auto SaveGameFolder = MakeSaveGameFolder(DirectoryName);
-	return PlatformFile.DirectoryExists(*SaveGameFolder);
+	return !SaveGameFolder.IsEmpty() && PlatformFile.DirectoryExists(*SaveGameFolder);
 }
 
-bool UStreamingLevelSaveLibrary::DeleteSaveGame(const FString SaveGameName)
+bool UStreamingLevelSaveLibrary::DeleteSaveGame(const FString SaveGameName, const UObject* WorldContextObject)
 {
-	if (SaveGameName.IsEmpty())
+	const FString Folder = MakeSaveGameFolder(SaveGameName);
+	if (Folder.IsEmpty()) return false;
+	if (WorldContextObject)
 	{
-		return false;
+		const UWorld* World = GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull);
+		if (!World || World->GetNetMode() == NM_Client) return false;
 	}
-	
-	IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
-	const FString SaveFolder = UStreamingLevelSaveLibrary::MakeSaveGameDir(SaveGameName);
-	if (!PlatformFile.DirectoryExists(*SaveFolder))
-	{
-		return false;
-	}
-
-	PlatformFile.DeleteDirectoryRecursively(*SaveFolder);
-	return true;
+#if PLATFORM_WINDOWS || PLATFORM_MAC || PLATFORM_LINUX
+	FSystemWideCriticalSection Lock(TEXT("StreamingLevelSave-") + FGuid::NewDeterministicGuid(FPaths::ConvertRelativePathToFull(Folder).ToLower()).ToString());
+	if (!Lock.IsValid()) return false;
+#endif
+	auto& Files = FPlatformFileManager::Get().GetPlatformFile();
+	return StreamingSaveFiles::Recover(Folder, true) && Files.DirectoryExists(*Folder) && Files.DeleteDirectoryRecursively(*Folder);
 }
 
 bool UStreamingLevelSaveLibrary::GetLevelActorData(AActor* Actor, FStreamingLevelActorData& OutData)
 {
-	if (Actor && Actor->Implements<UStreamingLevelSaveInterface>())
-	{
-		if (const ULevel* Level = IStreamingLevelSaveInterface::Execute_GetAssociateLevel(Actor))
-		{
-			OutData.LevelName = GetLevelName(Level);
-			OutData.ActorGuid = FGuid::NewDeterministicGuid(Actor->GetPathName());
-			return true;
-		}
-	}
-
-	return false;
+	OutData = {};
+	if (!IsSaveInterfaceObject(Actor, OutData.ActorGuid)) return false;
+	OutData.LevelName = GetLevelName(GetAssociateLevelDefault(Actor));
+	return OutData.IsValid();
 }
 
 TSoftObjectPtr<UWorld> UStreamingLevelSaveLibrary::GetProjectDefaultWorld()
@@ -223,10 +210,5 @@ TSoftObjectPtr<UWorld> UStreamingLevelSaveLibrary::GetProjectDefaultWorld()
 
 FString UStreamingLevelSaveLibrary::GetProjectDefaultWorldURL()
 {
-	if (const auto World = GetProjectDefaultWorld())
-	{
-		return World.GetAssetName();
-	}
-	
-	return "";
+	return GetProjectDefaultWorld().ToSoftObjectPath().GetLongPackageName();
 }

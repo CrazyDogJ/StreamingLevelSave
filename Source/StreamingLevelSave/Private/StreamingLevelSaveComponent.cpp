@@ -1,4 +1,4 @@
-﻿// Fill out your copyright notice in the Description page of Project Settings.
+// Fill out your copyright notice in the Description page of Project Settings.
 
 #include "StreamingLevelSaveComponent.h"
 
@@ -21,20 +21,13 @@ SUBSYSTEM* UStreamingLevelSaveComponent::GetSubsystem() const
 
 void UStreamingLevelSaveComponent::BeginPlay()
 {
-	if (LIBRARY::IsRuntimeObject(this) && GetOwner()->HasAuthority())
-	{
-		if (auto* Sub = GetSubsystem()) Sub->RuntimeActorComponents.FindOrAdd(this);
-	}
-	
+	if (auto* Sub = GetSubsystem(); Sub && LIBRARY::IsRuntimeObject(this) && GetWorld()->GetNetMode() != NM_Client)
+		Sub->RegisterRuntimeComponent(this);
 	Super::BeginPlay();
 }
 
 void UStreamingLevelSaveComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
-	if (LIBRARY::IsRuntimeObject(this) && GetOwner()->HasAuthority())
-	{
-		if (auto* Sub = GetSubsystem()) Sub->RuntimeActorComponents.Remove(this);
-	}
-	
+	if (auto* Sub = GetSubsystem()) Sub->UnregisterRuntimeComponent(this);
 	Super::EndPlay(EndPlayReason);
 }

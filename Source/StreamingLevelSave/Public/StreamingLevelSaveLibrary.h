@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "CoreMinimal.h"
 #include "StreamingLevelSaveInterface.h"
@@ -11,6 +11,7 @@ class STREAMINGLEVELSAVE_API UStreamingLevelSaveLibrary : public UBlueprintFunct
 	GENERATED_BODY()
 	
 public:
+	static bool IsSafePathSegment(const FString& Value);
 	static FString GetTempFileFolder();
 	static FString GetTempFileDir();
 	static FString MakeTempFilePath(const FString& TempFileName);
@@ -63,8 +64,8 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Streaming Level Save|Save Game")
 	static bool IsDirectoryExistInSaveGame(FString DirectoryName);
 
-	UFUNCTION(BlueprintCallable, Category = "Streaming Level Save")
-	static bool DeleteSaveGame(FString SaveGameName);
+	UFUNCTION(BlueprintCallable, Category = "Streaming Level Save", meta=(WorldContext="WorldContextObject"))
+	static bool DeleteSaveGame(FString SaveGameName, const UObject* WorldContextObject = nullptr);
 
 	UFUNCTION(BlueprintCallable, Category = "Streaming Level Save")
 	static bool GetLevelActorData(AActor* Actor, FStreamingLevelActorData& OutData);

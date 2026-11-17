@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "CoreMinimal.h"
 #include "StructUtils/InstancedStruct.h"
@@ -23,6 +23,25 @@ struct FStreamingLevelSaveRuntimeData
 	
 	UPROPERTY(BlueprintReadOnly)
 	FInstancedStruct AdditionalData;
+
+	UPROPERTY()
+	FGuid InstanceId;
+	UPROPERTY()
+	FName SavedName;
+	UPROPERTY()
+	FVector AngularVelocity = FVector::ZeroVector;
+	UPROPERTY()
+	bool bSimulatingPhysics = false;
+	UPROPERTY()
+	bool bHasPhysicsState = false;
+	UPROPERTY()
+	bool bRigidBodyAwake = true;
+	UPROPERTY()
+	bool bTickCheckCell = false;
+	UPROPERTY()
+	FName PreferredRuntimeGrid;
+	UPROPERTY()
+	FName PreferredDataLayer;
 };
 
 USTRUCT(BlueprintType)
@@ -40,6 +59,9 @@ struct FStreamingLevelSaveData
 	
 	UPROPERTY(BlueprintReadOnly)
 	TArray<FStreamingLevelSaveRuntimeData> RuntimeActorsSaveDatas;
+
+	UPROPERTY()
+	TMap<FGuid, FTransform> PlacedTransforms;
 };
 
 USTRUCT(BlueprintType)
@@ -66,4 +88,17 @@ struct FStreamingLevelActorData
 	{
 		return !LevelName.IsEmpty() && ActorGuid.IsValid();
 	}
+};
+
+// The original unversioned format used positional serialization for these three fields.
+USTRUCT()
+struct FStreamingLevelSaveLegacyData
+{
+	GENERATED_BODY()
+	UPROPERTY()
+	TArray<FGuid> DestroyedActors;
+	UPROPERTY()
+	TMap<FGuid, FInstancedStruct> SaveDatas;
+	UPROPERTY()
+	TArray<FStreamingLevelSaveRuntimeData> RuntimeActorsSaveDatas;
 };

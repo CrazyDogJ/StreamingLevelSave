@@ -1,9 +1,10 @@
-﻿// Fill out your copyright notice in the Description page of Project Settings.
+// Fill out your copyright notice in the Description page of Project Settings.
 
 
 #include "StreamingLevelSaveSequence.h"
 
 #include "StreamingLevelSaveLibrary.h"
+#include "StreamingLevelSaveFiles.h"
 #include "StreamingLevelSaveSubsystem.h"
 
 UStreamingLevelSaveSubsystem* UStreamingLevelSaveSequence::GetSubsystem() const
@@ -14,40 +15,26 @@ UStreamingLevelSaveSubsystem* UStreamingLevelSaveSequence::GetSubsystem() const
 
 FString UStreamingLevelSaveSequence::GetSaveSlotName(FString SlotName) const
 {
-	return SaveFileName + "/" + SlotName;
+	if (!Subsystem || Subsystem->SaveLoadSequence != this) return {};
+	if (bProgressing) return Subsystem->ResolveSlotFile(SlotName);
+	return UStreamingLevelSaveLibrary::IsSafePathSegment(SaveFileName) ? StreamingSaveFiles::SlotFile(SaveFileName, SlotName) : FString();
 }
 
 void UStreamingLevelSaveSequence::DeleteCurrentSaveFiles()
 {
-	UStreamingLevelSaveLibrary::DeleteSaveGame(SaveFileName);
+	if (!Subsystem || Subsystem->SaveLoadSequence != this) return;
+	if (bSaving && bProgressing) Subsystem->ClearStagedGameplayFiles();
+	else if (!bProgressing) UStreamingLevelSaveLibrary::DeleteSaveGame(SaveFileName, this);
 }
 
 void UStreamingLevelSaveSequence::SequenceFinish()
 {
-	CleanUp();
-	if (IsValid(Subsystem) && Subsystem->SaveLoadSequence == this) Subsystem->EndSaveLoadSequence();
+	if (Subsystem && Subsystem->SaveLoadSequence == this && bProgressing) Subsystem->EndSaveLoadSequence();
 }
 
-void UStreamingLevelSaveSequence::CopySaveFilesToTempPath() const
+void UStreamingLevelSaveSequence::SequenceFailed()
 {
-	IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
-
-	// Find folder
-	const FString SaveFolder = UStreamingLevelSaveLibrary::MakeSaveGameDir(SaveFileName) + LevelsSaveFolder;
-	if (!PlatformFile.DirectoryExists(*SaveFolder))
-	{
-		return;
-	}
-
-	// Copy temp files to save folder.
-	// TArray<FString> TempFiles;
-	// IFileManager::Get().FindFiles(TempFiles, *(SaveFolder + "/"));
-	// Create directory if not exist. Fixing loading problem.
-	if (!PlatformFile.DirectoryExists(*UStreamingLevelSaveLibrary::GetTempFileDir()))
-	{
-		PlatformFile.CreateDirectory(*UStreamingLevelSaveLibrary::GetTempFileDir());
-	}
-	PlatformFile.CopyDirectoryTree(*UStreamingLevelSaveLibrary::GetTempFileDir(), *(SaveFolder + "/"), true);
+	if (Subsystem && Subsystem->SaveLoadSequence == this && bProgressing) Subsystem->EndSaveLoadSequence(false);
 }
 
 class UWorld* UStreamingLevelSaveSequence::GetWorld() const
@@ -62,33 +49,10 @@ class UWorld* UStreamingLevelSaveSequence::GetWorld() const
 
 bool UStreamingLevelSaveSequence::CheckSaveFileNameValid_Implementation(const FString& SlotName) const
 {
-	return true;
+	return UStreamingLevelSaveLibrary::IsDirectoryExistInSaveGame(SlotName);
 }
 
 bool UStreamingLevelSaveSequence::IsAllowSaving_Implementation() const
 {
 	return true;
-}
-
-void UStreamingLevelSaveSequence::CopyTempFilesToSavePath() const
-{
-	IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
-
-	// Create folder
-	const FString SaveFolder = UStreamingLevelSaveLibrary::MakeSaveGameDir(SaveFileName) + LevelsSaveFolder;
-	if (!PlatformFile.DirectoryExists(*SaveFolder))
-	{
-		if (!PlatformFile.CreateDirectoryTree(*SaveFolder))
-		{
-			return;
-		}
-	}
-
-	// Copy temp files to save folder.
-	if (!IsValid(Subsystem)) return;
-	const auto TempFiles = Subsystem->CollectTempSaveFiles();
-	for (const auto FileName : TempFiles)
-	{
-		PlatformFile.CopyFile(*(SaveFolder + "/" + FileName), *(UStreamingLevelSaveLibrary::GetTempFileDir() + FileName));
-	}
 }

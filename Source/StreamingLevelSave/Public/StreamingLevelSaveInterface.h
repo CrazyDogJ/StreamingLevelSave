@@ -1,4 +1,4 @@
-﻿// Fill out your copyright notice in the Description page of Project Settings.
+// Fill out your copyright notice in the Description page of Project Settings.
 
 #pragma once
 
@@ -8,34 +8,31 @@
 #include "UObject/Interface.h"
 #include "StreamingLevelSaveInterface.generated.h"
 
+USTRUCT()
+struct FStreamingSavedReference
+{
+	GENERATED_BODY()
+	UPROPERTY()
+	FName Property;
+	UPROPERTY()
+	int32 Index = 0;
+	UPROPERTY()
+	FGuid Target;
+	UPROPERTY()
+	FString Subobject;
+};
+
 USTRUCT(BlueprintType)
 struct STREAMINGLEVELSAVE_API FObjectDefaultSaveData
 {
 	GENERATED_BODY()
 
 	FObjectDefaultSaveData() {}
-	FObjectDefaultSaveData(UObject* ObjectToSave)
-	{
-		if (ObjectToSave)
-		{
-			FMemoryWriter MemoryWriter(Data, true);
-			FObjectAndNameAsStringProxyArchive Ar(MemoryWriter, false);
-			Ar.ArIsSaveGame = true;
-			ObjectToSave->Serialize(Ar);
-		}
-	}
+	explicit FObjectDefaultSaveData(UObject* ObjectToSave);
+	void LoadSaveData(UObject* ObjectToLoad) const;
 
-	void LoadSaveData(UObject* ObjectToLoad) const
-	{
-		if (ObjectToLoad)
-		{
-			FMemoryReader MemoryReader(Data, true);
-			FObjectAndNameAsStringProxyArchive Ar(MemoryReader, true);
-			Ar.ArIsSaveGame = true;
-			ObjectToLoad->Serialize(Ar);
-		}
-	}
-	
+	UPROPERTY(SaveGame)
+	TArray<FStreamingSavedReference> References;
 	UPROPERTY(BlueprintReadOnly, SaveGame)
 	TArray<uint8> Data;
 };
@@ -60,6 +57,12 @@ public:
 	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Streaming Level Save")
 	FInstancedStruct GetSaveData();
 	virtual FInstancedStruct GetSaveData_Implementation();
+
+	/** Called before deferred construction for runtime actors, or before a streamed level becomes visible.
+	 * Only initialize properties needed by construction here. Components may not exist yet. */
+	UFUNCTION(BlueprintNativeEvent, Category = "Streaming Level Save")
+	void PrepareForStreamingRestore(const FInstancedStruct& SaveData);
+	virtual void PrepareForStreamingRestore_Implementation(const FInstancedStruct& SaveData) {}
 
 	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Streaming Level Save")
 	void LoadSaveData(const FInstancedStruct& SaveData);
