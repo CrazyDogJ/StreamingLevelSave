@@ -11,7 +11,7 @@ struct FStreamingLevelSaveRuntimeData
 
 	UPROPERTY(BlueprintReadOnly)
 	TSoftClassPtr<AActor> ActorClass;
-	
+
 	UPROPERTY(BlueprintReadOnly)
 	FTransform ActorTransform;
 
@@ -20,7 +20,7 @@ struct FStreamingLevelSaveRuntimeData
 
 	UPROPERTY(BlueprintReadOnly)
 	TMap<FGuid, FInstancedStruct> Components;
-	
+
 	UPROPERTY(BlueprintReadOnly)
 	FInstancedStruct AdditionalData;
 
@@ -37,11 +37,25 @@ struct FStreamingLevelSaveRuntimeData
 	UPROPERTY()
 	bool bRigidBodyAwake = true;
 	UPROPERTY()
-	bool bTickCheckCell = false;
-	UPROPERTY()
 	FName PreferredRuntimeGrid;
 	UPROPERTY()
 	FName PreferredDataLayer;
+
+	// Allow a definition to resolve to a new actor class.
+	UPROPERTY(BlueprintReadOnly)
+	TSoftObjectPtr<UObject> ActorDefinition;
+};
+
+USTRUCT()
+struct FStreamingPlacedRecord
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	FInstancedStruct Actor;
+
+	UPROPERTY()
+	TMap<FGuid, FInstancedStruct> Components;
 };
 
 USTRUCT(BlueprintType)
@@ -51,17 +65,14 @@ struct FStreamingLevelSaveData
 
 	/** Save destroyed datas for persistent actors. */
 	UPROPERTY(BlueprintReadOnly)
-	TArray<FGuid> DestroyedActors;
+	TSet<FGuid> DestroyedActors;
 
-	/** Save datas for persistent actors and components. */
-	UPROPERTY(BlueprintReadOnly)
-	TMap<FGuid, FInstancedStruct> SaveDatas;
-	
+	/** Each component key is local to a single placed actor. */
+	UPROPERTY()
+	TMap<FGuid, FStreamingPlacedRecord> SaveDatas;
+
 	UPROPERTY(BlueprintReadOnly)
 	TArray<FStreamingLevelSaveRuntimeData> RuntimeActorsSaveDatas;
-
-	UPROPERTY()
-	TMap<FGuid, FTransform> PlacedTransforms;
 };
 
 USTRUCT(BlueprintType)
@@ -88,17 +99,4 @@ struct FStreamingLevelActorData
 	{
 		return !LevelName.IsEmpty() && ActorGuid.IsValid();
 	}
-};
-
-// The original unversioned format used positional serialization for these three fields.
-USTRUCT()
-struct FStreamingLevelSaveLegacyData
-{
-	GENERATED_BODY()
-	UPROPERTY()
-	TArray<FGuid> DestroyedActors;
-	UPROPERTY()
-	TMap<FGuid, FInstancedStruct> SaveDatas;
-	UPROPERTY()
-	TArray<FStreamingLevelSaveRuntimeData> RuntimeActorsSaveDatas;
 };

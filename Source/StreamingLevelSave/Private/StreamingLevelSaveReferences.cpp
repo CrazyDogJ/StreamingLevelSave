@@ -1,5 +1,5 @@
 #include "StreamingLevelSaveInterface.h"
-#include "StreamingLevelSaveSubsystem.h"
+#include "StreamingLevelSaveWorldSubsystem.h"
 #include "StreamingLevelSaveLibrary.h"
 #include "UObject/UnrealType.h"
 
@@ -10,10 +10,10 @@ namespace
 		if (!IsValid(Object)) return nullptr;
 		return Object->IsA<AActor>() ? Cast<AActor>(Object) : Object->GetTypedOuter<AActor>();
 	}
-	UStreamingLevelSaveSubsystem* SaveSystem(UObject* Object)
+	UStreamingLevelSaveWorldSubsystem* SaveSystem(UObject* Object)
 	{
 		const AActor* Owner = OwningActor(Object);
-		return Owner && Owner->GetGameInstance() ? Owner->GetGameInstance()->GetSubsystem<UStreamingLevelSaveSubsystem>() : nullptr;
+		return Owner ? UWorld::GetSubsystem<UStreamingLevelSaveWorldSubsystem>(Owner->GetWorld()) : nullptr;
 	}
 	void* ReferenceAddress(UObject* Source, const FStreamingSavedReference& Link, FObjectProperty*& Property)
 	{
@@ -52,22 +52,21 @@ void FObjectDefaultSaveData::LoadSaveData(UObject* Object) const
 		if (auto* Sub = SaveSystem(Object)) Sub->RestoreReferences(Object, References);
 }
 
-FGuid UStreamingLevelSaveSubsystem::GetSavedActorId(AActor* Actor) const
+FGuid UStreamingLevelSaveWorldSubsystem::GetSavedActorId(AActor* Actor) const
 {
 	if (!IsValid(Actor)) return {};
 	if (const auto* Runtime = ActorIds.Find(Actor)) return *Runtime;
-	FGuid Id;
-	if (IsPlacedActor(Actor)) UStreamingLevelSaveLibrary::IsSaveInterfaceObject(Actor, Id);
-	return Id;
+	if (const auto* Id = PlacedIds.Find(Actor)) return *Id;
+	return {}; // Only enrolled objects have a resolvable persistence ID.
 }
 
-AActor* UStreamingLevelSaveSubsystem::FindSavedActor(FGuid Id) const
+AActor* UStreamingLevelSaveWorldSubsystem::FindSavedActor(FGuid Id) const
 {
 	if (const auto* Actor = LiveActors.Find(Id)) return Actor->Get();
 	return PlacedActors.FindRef(Id).Get();
 }
 
-void UStreamingLevelSaveSubsystem::CaptureReferences(UObject* Source, TArray<FStreamingSavedReference>& Result) const
+void UStreamingLevelSaveWorldSubsystem::CaptureReferences(UObject* Source, TArray<FStreamingSavedReference>& Result) const
 {
 	for (TFieldIterator<FProperty> It(Source->GetClass()); It; ++It)
 	{
@@ -102,7 +101,7 @@ void UStreamingLevelSaveSubsystem::CaptureReferences(UObject* Source, TArray<FSt
 	}
 }
 
-void UStreamingLevelSaveSubsystem::RestoreReferences(UObject* Source, const TArray<FStreamingSavedReference>& Links)
+void UStreamingLevelSaveWorldSubsystem::RestoreReferences(UObject* Source, const TArray<FStreamingSavedReference>& Links)
 {
 	DeferredReferences.Remove(Source);
 	for (const auto& Link : Links)
@@ -119,7 +118,7 @@ void UStreamingLevelSaveSubsystem::RestoreReferences(UObject* Source, const TArr
 	}
 }
 
-void UStreamingLevelSaveSubsystem::ResolveDeferredReferences()
+void UStreamingLevelSaveWorldSubsystem::ResolveDeferredReferences()
 {
 	for (auto It = DeferredReferences.CreateIterator(); It; ++It)
 	{

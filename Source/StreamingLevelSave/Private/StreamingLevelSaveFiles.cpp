@@ -14,7 +14,7 @@ namespace StreamingSaveFiles
 namespace
 {
 	constexpr uint32 Magic = 0x534C5343;
-	constexpr uint32 FormatVersion = 1;
+	constexpr uint32 FormatVersion = 2;
 
 	FString BackupPath(const FString& Path)
 	{
@@ -109,17 +109,7 @@ bool ReadCell(const FString& Path, FStreamingLevelSaveData& Out)
 		FStreamingLevelSaveData::StaticStruct()->SerializeItem(Ar, &Result, nullptr);
 		if (Ar.IsError()) return false;
 	}
-	else
-	{
-		Reader.Seek(0);
-		FStreamingLevelSaveLegacyData Old;
-		FObjectAndNameAsStringProxyArchive Ar(Reader, true);
-		FStreamingLevelSaveLegacyData::StaticStruct()->SerializeBin(Ar, &Old);
-		if (Ar.IsError()) return false;
-		Result.DestroyedActors = MoveTemp(Old.DestroyedActors);
-		Result.SaveDatas = MoveTemp(Old.SaveDatas);
-		Result.RuntimeActorsSaveDatas = MoveTemp(Old.RuntimeActorsSaveDatas);
-	}
+	else return false;
 	if (Reader.IsError() || Reader.Tell() != Reader.TotalSize()) return false;
 	Out = MoveTemp(Result);
 	return true;

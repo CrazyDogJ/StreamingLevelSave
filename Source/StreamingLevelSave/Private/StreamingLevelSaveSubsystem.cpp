@@ -6,10 +6,7 @@
 #include "ImageUtils.h"
 #include "Engine/GameViewportClient.h"
 #include "HAL/PlatformFileManager.h"
-#include "Streaming/LevelStreamingDelegates.h"
-#include "WorldPartition/WorldPartitionRuntimeCell.h"
-#include "WorldPartition/WorldPartition.h"
-#include "WorldPartition/RuntimeHashSet/WorldPartitionRuntimeCellDataHashSet.h"
+#include "StreamingLevelSaveWorldSubsystem.h"
 
 using FLibrary = UStreamingLevelSaveLibrary;
 
@@ -21,23 +18,37 @@ namespace
 	TSet<FString> BusySlots;
 }
 
-FStreamingLevelSaveData* UStreamingLevelSaveSubsystem::GetOrAddCellSaveData(const FString& Name, TMap<FString, FStreamingLevelSaveData>& Map)
+bool UStreamingLevelSaveSubsystem::HasAuthority() const
 {
-	return FLibrary::IsSafePathSegment(Name) ? &Map.FindOrAdd(Name) : nullptr;
+	const UWorld* World = GetWorld();
+	return UStreamingLevelSaveSettings::GetEnableSaveLoad() && World && World->IsGameWorld() && World->GetNetMode() != NM_Client;
 }
 
-FStreamingLevelSaveData* UStreamingLevelSaveSubsystem::GetOrAddTempCellSaveData(const FString& Name)
+const ULevel* UStreamingLevelSaveSubsystem::GetRuntimeLevel(const AActor* Actor) const
 {
-	return GetOrAddCellSaveData(Name, TempSaveDatas);
+	auto* Registry = IsValid(Actor) ? UWorld::GetSubsystem<UStreamingLevelSaveWorldSubsystem>(Actor->GetWorld()) : nullptr;
+	return Registry ? Registry->GetRuntimeLevel(Actor) : nullptr;
 }
 
-bool UStreamingLevelSaveSubsystem::AcceptWorld(const UWorld* World) const
+FGuid UStreamingLevelSaveSubsystem::GetSavedActorId(AActor* Actor) const
 {
-	return UStreamingLevelSaveSettings::GetEnableSaveLoad() && World && World->IsGameWorld() &&
-		World->GetGameInstance() == GetGameInstance() && World->GetNetMode() != NM_Client;
+	auto* Registry = UWorld::GetSubsystem<UStreamingLevelSaveWorldSubsystem>(GetWorld());
+	return Registry ? Registry->GetSavedActorId(Actor) : FGuid();
 }
 
-bool UStreamingLevelSaveSubsystem::HasAuthority() const { return AcceptWorld(GetWorld()); }
+AActor* UStreamingLevelSaveSubsystem::FindSavedActor(FGuid Id) const
+{
+	auto* Registry = UWorld::GetSubsystem<UStreamingLevelSaveWorldSubsystem>(GetWorld());
+	return Registry ? Registry->FindSavedActor(Id) : nullptr;
+}
+
+void UStreamingLevelSaveSubsystem::AddDestroyedLevelActor(const FStreamingLevelActorData Info)
+{
+	if (!HasAuthority() || !Info.IsValid() || Info.LevelName != FLibrary::GetWorldKey(GetWorld())) return;
+	if (auto* Registry = GetWorld()->GetSubsystem<UStreamingLevelSaveWorldSubsystem>(); Registry && Registry->Ready())
+		Registry->MarkDestroyed(Info.ActorGuid);
+}
+
 bool UStreamingLevelSaveSubsystem::IsSaving() const { return SaveLoadSequence && SaveLoadSequence->bProgressing && SaveLoadSequence->bSaving; }
 bool UStreamingLevelSaveSubsystem::IsLoading() const { return SaveLoadSequence && SaveLoadSequence->bProgressing && !SaveLoadSequence->bSaving; }
 bool UStreamingLevelSaveSubsystem::IsAllowSaving() const
@@ -148,35 +159,8 @@ void UStreamingLevelSaveSubsystem::EndSaveLoadSequence(bool bSuccess)
 			const auto* Context = GetGameInstance()->GetWorldContext();
 			if (Context && Context->TravelURL.IsEmpty() && GetWorld()->NextURL.IsEmpty() && !GetWorld()->IsInSeamlessTravel())
 			{
-				// In-place loads can replace runtime actors. A placed actor already destroyed
-				// by gameplay requires map travel to be constructed again.
-				for (const ULevel* Level : VisibleStreamingLevels)
-				{
-					const FString Key = FLibrary::GetLevelName(Level);
-					const auto* Current = TempSaveDatas.Find(Key);
-					if (!Current || Current->DestroyedActors.IsEmpty()) continue;
-					FStreamingLevelSaveData Incoming;
-					FString Path = PreparedSession / (Key + TEXT(".sav"));
-					if (!Files().FileExists(*Path)) Path = PreparedSession / (FLibrary::GetLevelName(Level->GetOutermost()->GetName()) + TEXT(".sav"));
-					if (Files().FileExists(*Path) && !StreamingSaveFiles::ReadCell(Path, Incoming)) { bSuccess = false; break; }
-					const TSet<FGuid> IncomingDestroyed(Incoming.DestroyedActors);
-					if (Current->DestroyedActors.ContainsByPredicate([&](const FGuid& Id){ return !IncomingDestroyed.Contains(Id); }))
-					{
-						UE_LOG(LogTemp, Warning, TEXT("StreamingLevelSave: reload the map to restore previously destroyed placed actors"));
-						bSuccess = false;
-						break;
-					}
-				}
-				if (bSuccess)
-				{
-					TArray<TWeakObjectPtr<AActor>> OldActors;
-					LiveActors.GenerateValueArray(OldActors);
-					for (const auto& Actor : OldActors) if (Actor.IsValid()) Actor->Destroy(true);
-					OutgoingWorld.Reset();
-					ActivateSession(GetWorld());
-					for (const auto* Level : VisibleStreamingLevels.Array())
-						if (IsValid(Level)) LoadLevelInternal(Level);
-				}
+				auto* Registry = GetWorld()->GetSubsystem<UStreamingLevelSaveWorldSubsystem>();
+				bSuccess = Registry && Registry->ReloadInPlace();
 			}
 		}
 		SaveLoadSequence->bProgressing = false;
@@ -214,69 +198,38 @@ void UStreamingLevelSaveSubsystem::ClearStagedGameplayFiles()
 	}
 }
 
-bool UStreamingLevelSaveSubsystem::IsIgnored(const ULevel* Level) const
-{
-	if (!IsValid(Level)) return true;
-	const auto& Names = GetDefault<UStreamingLevelSaveSettings>()->IgnoreLevelNames;
-	return Names.Contains(FLibrary::GetLevelName(Level->GetOutermost()->GetName())) || Names.Contains(FLibrary::GetLevelName(Level));
-}
-
 bool UStreamingLevelSaveSubsystem::ReadCell(const FString& Key, FStreamingLevelSaveData& Out)
 {
 	if (DamagedCells.Contains(Key)) return false;
-	if (const auto* Cached = TempSaveDatas.Find(Key)) { Out = *Cached; return true; }
-	FString Name = Key;
 	const FString Path = SessionDirectory / (Key + TEXT(".sav"));
-	if (!StreamingSaveFiles::Recover(Path, false)) { DamagedCells.Add(Key); return false; }
-	if (!Files().FileExists(*Path))
-	{
-		if (const FString* Old = LegacyFiles.Find(Key)) Name = *Old;
-	}
-	const FString Source = SessionDirectory / (Name + TEXT(".sav"));
-	if (!Files().FileExists(*Source)) return true;
-	if (StreamingSaveFiles::ReadCell(Source, Out)) return true;
+	if (StreamingSaveFiles::Recover(Path, false) && (!Files().FileExists(*Path) || StreamingSaveFiles::ReadCell(Path, Out))) return true;
 	DamagedCells.Add(Key);
-	UE_LOG(LogTemp, Error, TEXT("StreamingLevelSave: refusing to overwrite unreadable cell %s"), *Source);
+	UE_LOG(LogTemp, Error, TEXT("StreamingLevelSave: refusing to overwrite unreadable record %s"), *Path);
 	return false;
 }
 
 bool UStreamingLevelSaveSubsystem::WriteCell(const FString& Key, FStreamingLevelSaveData& Data)
 {
 	if (DamagedCells.Contains(Key)) return false;
-	if (!StreamingSaveFiles::WriteCell(SessionDirectory / (Key + TEXT(".sav")), Data))
+	const FString Path = SessionDirectory / (Key + TEXT(".sav"));
+	const bool bEmpty = Data.RuntimeActorsSaveDatas.IsEmpty() && Data.DestroyedActors.IsEmpty() && Data.SaveDatas.IsEmpty();
+	if (bEmpty ? (!Files().FileExists(*Path) || Files().DeleteFile(*Path)) :
+		(Files().CreateDirectoryTree(*SessionDirectory) && StreamingSaveFiles::WriteCell(Path, Data)))
 	{
-		UE_LOG(LogTemp, Error, TEXT("StreamingLevelSave: could not commit cell %s"), *Key);
-		TempSaveDatas.Add(Key, Data);
-		DirtyCells.Add(Key);
-		return false;
+		FailedCaptures.Remove(Key);
+		return true;
 	}
-	DirtyCells.Remove(Key);
-	if (const FString* Old = LegacyFiles.Find(Key); Old && *Old != Key)
-	{
-		Files().DeleteFile(*(SessionDirectory / (*Old + TEXT(".sav"))));
-		LegacyFiles.Remove(Key);
-	}
-	return true;
+	UE_LOG(LogTemp, Error, TEXT("StreamingLevelSave: could not commit %s"), *Path);
+	FailedCaptures.Add(Key);
+	return false;
 }
 
 bool UStreamingLevelSaveSubsystem::CollectCells()
 {
 	if (!HasAuthority() || bCollecting || !DamagedCells.IsEmpty() || !Files().CreateDirectoryTree(*SessionDirectory)) return false;
 	TGuardValue<bool> Collecting(bCollecting, true);
-	TMultiMap<const ULevel*, UStreamingLevelSaveComponent*> Groups;
-	RefreshAssignments(Groups);
-	for (const ULevel* Level : VisibleStreamingLevels.Array())
-		if (VisibleStreamingLevels.Contains(Level) && !SaveLevelInternal(Level, true, Groups)) return false;
-	for (const FString& Key : DirtyCells.Array())
-	{
-		FStreamingLevelSaveData Pending = TempSaveDatas.FindRef(Key);
-		// A surviving runtime actor was just captured at its current location.
-		Pending.RuntimeActorsSaveDatas.RemoveAll([this](const auto& Entry)
-		{ const auto* Live = LiveActors.Find(Entry.InstanceId); return Live && Live->IsValid(); });
-		if (!WriteCell(Key, Pending)) return false;
-		TempSaveDatas.Remove(Key);
-	}
-	return FailedCaptures.IsEmpty();
+	auto* Registry = GetWorld()->GetSubsystem<UStreamingLevelSaveWorldSubsystem>();
+	return Registry && Registry->Capture(nullptr) && FailedCaptures.IsEmpty();
 }
 
 TArray<FString> UStreamingLevelSaveSubsystem::CollectTempSaveFiles()
@@ -318,24 +271,13 @@ void UStreamingLevelSaveSubsystem::Initialize(FSubsystemCollectionBase& Collecti
 	Super::Initialize(Collection);
 	if (!UStreamingLevelSaveSettings::GetEnableSaveLoad()) return;
 	SessionDirectory = NewSession();
-	AssignDelegates();
+	FCoreUObjectDelegates::PostLoadMapWithWorld.AddUObject(this, &ThisClass::PostLoadMapWithWorld);
 	const auto Class = UStreamingLevelSaveSettings::GetDefaultSaveSequenceClass();
 	if (Class && !Class->HasAnyClassFlags(CLASS_Abstract))
 	{
 		SaveLoadSequence = NewObject<UStreamingLevelSaveSequence>(this, Class);
 		SaveLoadSequence->SetSubsystem(this);
 	}
-}
-
-void UStreamingLevelSaveSubsystem::ResetSession()
-{
-	DeferredReferences.Reset();
-	PlacedActors.Reset();
-	TempSaveDatas.Reset();
-	LegacyFiles.Reset();
-	DirtyCells.Reset();
-	FailedCaptures.Reset();
-	DamagedCells.Reset();
 }
 
 void UStreamingLevelSaveSubsystem::ClearSessionDirectory()
@@ -346,18 +288,20 @@ void UStreamingLevelSaveSubsystem::ClearSessionDirectory()
 
 void UStreamingLevelSaveSubsystem::ClearAllTempFiles()
 {
-	if (!HasAuthority() || bCollecting || !ActiveCaptures.IsEmpty()) return;
+	if (!HasAuthority() || bCollecting) return;
+	auto* Registry = GetWorld()->GetSubsystem<UStreamingLevelSaveWorldSubsystem>();
+	if (Registry && Registry->bCapturing) return;
+	if (Registry) Registry->ResetProgress();
 	ClearSessionDirectory();
 	SessionDirectory = NewSession();
-	ResetSession();
+	DamagedCells.Reset();
+	FailedCaptures.Reset();
 }
 
 void UStreamingLevelSaveSubsystem::Deinitialize()
 {
 	bEndingSequence = true;
-	if (!DirtyCells.IsEmpty() && HasAuthority() && !CollectCells())
-		UE_LOG(LogTemp, Error, TEXT("StreamingLevelSave: unsaved cells remain at shutdown; keeping %s"), *SessionDirectory);
-	RemoveDelegates();
+	FCoreUObjectDelegates::PostLoadMapWithWorld.RemoveAll(this);
 	UGameViewportClient::OnScreenshotCaptured().RemoveAll(this);
 	if (SaveLoadSequence)
 	{
@@ -369,10 +313,7 @@ void UStreamingLevelSaveSubsystem::Deinitialize()
 	if (!PreparedSession.IsEmpty()) Files().DeleteDirectoryRecursively(*PreparedSession);
 	BusySlots.Remove(OperationSlot.ToLower());
 	SlotLock.Reset();
-	if (UStreamingLevelSaveSettings::GetClearTempFilesOnEndGame() && DirtyCells.IsEmpty()) ClearSessionDirectory();
-	ResetSession();
-	VisibleStreamingLevels.Reset();
-	RuntimeActorComponents.Reset();
+	if (UStreamingLevelSaveSettings::GetClearTempFilesOnEndGame() && FailedCaptures.IsEmpty()) ClearSessionDirectory();
 	Super::Deinitialize();
 }
 
@@ -380,159 +321,21 @@ void UStreamingLevelSaveSubsystem::ActivateSession(UWorld* World)
 {
 	if (PreparedSession.IsEmpty() || OutgoingWorld.Get() == World) return;
 	ClearSessionDirectory();
-	ResetSession();
+	DamagedCells.Reset();
+	FailedCaptures.Reset();
 	LoadedSlotWorld = World;
 	SessionDirectory = MoveTemp(PreparedSession);
 	PreparedSession.Reset();
 	OutgoingWorld.Reset();
 }
 
-void UStreamingLevelSaveSubsystem::AttachWorld(UWorld* World)
-{
-	if (!AcceptWorld(World) || DestructionHandlers.Contains(World)) return;
-	World->OnWorldPreBeginPlay.AddUObject(this, &ThisClass::BeforeWorldBegins, World);
-	DestructionHandlers.Add(World, World->AddOnActorDestroyedHandler(FOnActorDestroyed::FDelegate::CreateUObject(this, &ThisClass::OnLevelActorDestroyed)));
-}
-void UStreamingLevelSaveSubsystem::DetachWorld(UWorld* World)
-{
-	World->OnWorldPreBeginPlay.RemoveAll(this);
-	if (FDelegateHandle* Handle = DestructionHandlers.Find(World)) World->RemoveOnActorDestroyedHandler(*Handle);
-	DestructionHandlers.Remove(World);
-}
-void UStreamingLevelSaveSubsystem::OnWorldInit(UWorld* World, const UWorld::InitializationValues Values) { AttachWorld(World); }
-void UStreamingLevelSaveSubsystem::OnWorldCleanup(UWorld* World, bool, bool)
-{
-	if (!World) return;
-	PreLevelRemovedFromWorld(nullptr, World);
-	// The engine may already have detached a level or cleared its game instance.
-	for (auto It = LevelWorlds.CreateIterator(); It; ++It)
-	{
-		if (It.Value().Get() != World && It.Value().IsValid()) continue;
-		VisibleStreamingLevels.Remove(It.Key());
-		SpatialCells.Remove(It.Key());
-		It.RemoveCurrent();
-		++Revision;
-	}
-	DetachWorld(World);
-}
-void UStreamingLevelSaveSubsystem::AssignDelegates()
-{
-	if (!UStreamingLevelSaveSettings::GetEnableSaveLoad()) return;
-	RemoveDelegates();
-	FCoreUObjectDelegates::PostLoadMapWithWorld.AddUObject(this, &ThisClass::PostLoadMapWithWorld);
-	FLevelStreamingDelegates::OnLevelBeginMakingVisible.AddUObject(this, &ThisClass::BeforeLevelVisible);
-	FWorldDelegates::OnPostWorldInitialization.AddUObject(this, &ThisClass::OnWorldInit);
-	FWorldDelegates::OnWorldCleanup.AddUObject(this, &ThisClass::OnWorldCleanup);
-	FWorldDelegates::LevelAddedToWorld.AddUObject(this, &ThisClass::LevelAddedToWorld);
-	FWorldDelegates::PreLevelRemovedFromWorld.AddUObject(this, &ThisClass::PreLevelRemovedFromWorld);
-	AttachWorld(GetWorld());
-}
-
-void UStreamingLevelSaveSubsystem::RemoveDelegates()
-{
-	FCoreUObjectDelegates::PostLoadMapWithWorld.RemoveAll(this);
-	FLevelStreamingDelegates::OnLevelBeginMakingVisible.RemoveAll(this);
-	FWorldDelegates::OnPostWorldInitialization.RemoveAll(this);
-	FWorldDelegates::OnWorldCleanup.RemoveAll(this);
-	FWorldDelegates::LevelAddedToWorld.RemoveAll(this);
-	FWorldDelegates::PreLevelRemovedFromWorld.RemoveAll(this);
-	for (auto& Pair : DestructionHandlers)
-		if (auto* World = Pair.Key.Get())
-		{
-			World->OnWorldPreBeginPlay.RemoveAll(this);
-			World->RemoveOnActorDestroyedHandler(Pair.Value);
-		}
-	DestructionHandlers.Reset();
-}
-
-void UStreamingLevelSaveSubsystem::StartLevel(ULevel* Level, UWorld* World)
-{
-	if (!AcceptWorld(World) || !Level || IsIgnored(Level) || VisibleStreamingLevels.Contains(Level)) return;
-	AttachWorld(World);
-	ActivateSession(World);
-	VisibleStreamingLevels.Add(Level);
-	LevelWorlds.Add(Level, World);
-	if (const auto* Cell = Cast<UWorldPartitionRuntimeCell>(Level->GetWorldPartitionRuntimeCell()); Cell && Cell->IsSpatiallyLoaded() && !Cell->GetIsHLOD())
-	{
-		auto& Entry = SpatialCells.FindOrAdd(Level);
-		Entry.Key = FLibrary::GetLevelName(Level);
-		Entry.Layers = Cell->GetDataLayers();
-		Entry.Bounds = Cell->GetCellBounds();
-		if (auto* Hash = Cast<UWorldPartitionRuntimeCellDataHashSet>(Cell->RuntimeCellData)) Entry.bIs2D = Hash->bIs2D;
-		Entry.Grid = Cell->RuntimeCellData->GridName;
-		if (const auto* Partition = Cell->GetOuterWorld() ? Cell->GetOuterWorld()->GetWorldPartition() : nullptr) Entry.Transform = Partition->GetInstanceTransform();
-	}
-	++Revision;
-	LoadLevelInternal(Level);
-}
-
 void UStreamingLevelSaveSubsystem::PostLoadMapWithWorld(UWorld* World)
 {
-	if (!AcceptWorld(World)) return;
+	if (!World || World != GetWorld() || !HasAuthority()) return;
 	ActivateSession(World);
 	if (LoadedSlotWorld.Get() != World && GetDefault<UStreamingLevelSaveSettings>()->PostLoadMapClearTemp.Contains(FLibrary::GetLevelName(World->GetOutermost()->GetName())))
 		ClearAllTempFiles();
-	StartLevel(World->PersistentLevel, World);
 }
-void UStreamingLevelSaveSubsystem::LevelAddedToWorld(ULevel* Level, UWorld* World)
-{
-	if (World && World->PersistentLevel != Level) StartLevel(World->PersistentLevel, World);
-	StartLevel(Level, World);
-}
-
-void UStreamingLevelSaveSubsystem::RemoveLevels(const TArray<const ULevel*>& Levels, UWorld* World)
-{
-	TMultiMap<const ULevel*, UStreamingLevelSaveComponent*> Groups;
-	const bool bCapture = World != OutgoingWorld.Get();
-	if (bCapture)
-	{
-		RefreshAssignments(Groups);
-		// Actors physically spawned into a streaming level are removed by UE even if
-		// their logical cell changed. Rehome them before their original level leaves.
-		TMap<const ULevel*, TSet<FGuid>> Transfers;
-		for (const auto& Pair : Groups)
-		{
-			const auto* Marker = Pair.Value;
-			if (IsValid(Marker) && IsValid(Marker->GetOwner()) && Marker->bSave &&
-				Levels.Contains(Marker->GetOwner()->GetLevel()) && !Levels.Contains(Pair.Key) && VisibleStreamingLevels.Contains(Pair.Key))
-				Transfers.FindOrAdd(Pair.Key).Add(Marker->InstanceId);
-		}
-		for (const auto& Pair : Transfers)
-		{
-			FStreamingLevelSaveData Snapshot;
-			if (!SaveLevelInternal(Pair.Key, true, Groups, &Snapshot)) continue;
-			Snapshot.RuntimeActorsSaveDatas.RemoveAll([&](const auto& Entry){ return !Pair.Value.Contains(Entry.InstanceId); });
-			for (const auto& Entry : Snapshot.RuntimeActorsSaveDatas)
-				if (AActor* Previous = FindSavedActor(Entry.InstanceId)) Previous->Destroy(true);
-			RestoreRuntimeActors(Pair.Key, Snapshot);
-			if (auto* Cache = TempSaveDatas.Find(FLibrary::GetLevelName(Pair.Key)))
-				Cache->RuntimeActorsSaveDatas.Append(Snapshot.RuntimeActorsSaveDatas);
-		}
-	}
-	for (const ULevel* Level : Levels)
-	{
-		if (!VisibleStreamingLevels.Contains(Level) || !IsValid(Level) || Level->GetWorld() != World) continue;
-		if (bCapture && !SaveLevelInternal(Level, false, Groups))
-		{
-			const FString Key = FLibrary::GetLevelName(Level);
-			if (!DirtyCells.Contains(Key)) FailedCaptures.Add(Key);
-		}
-		for (auto It = PlacedActors.CreateIterator(); It; ++It)
-			if (!It.Value().IsValid() || It.Value()->GetLevel() == Level) It.RemoveCurrent();
-		LevelWorlds.Remove(Level);
-		SpatialCells.Remove(Level);
-		VisibleStreamingLevels.Remove(Level);
-		++Revision;
-	}
-}
-
-void UStreamingLevelSaveSubsystem::PreLevelRemovedFromWorld(ULevel* Level, UWorld* World)
-{
-	if (!AcceptWorld(World)) return;
-	if (Level) RemoveLevels({Level}, World);
-	else RemoveLevels(VisibleStreamingLevels.Array(), World);
-}
-
 void UStreamingLevelSaveSubsystem::TakeScreenshot()
 {
 	if (!GetWorld() || !GetGameInstance() || !GetGameInstance()->GetGameViewportClient() || GetWorld()->GetNetMode() == NM_DedicatedServer)

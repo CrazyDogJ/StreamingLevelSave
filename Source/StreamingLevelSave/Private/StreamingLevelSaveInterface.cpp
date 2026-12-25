@@ -12,7 +12,7 @@ FGuid IStreamingLevelSaveInterface::GetIdentityGuid_Implementation() const
 
 FInstancedStruct IStreamingLevelSaveInterface::GetSaveData_Implementation()
 {
-	return UStreamingLevelSaveLibrary::GetSaveDataInternal(Cast<UObject>(this));
+	return {}; // No custom payload. The subsystem captures SaveGame deltas.
 }
 
 void IStreamingLevelSaveInterface::LoadSaveData_Implementation(const FInstancedStruct& SaveData)

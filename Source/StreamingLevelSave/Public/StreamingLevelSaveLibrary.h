@@ -9,7 +9,7 @@ UCLASS()
 class STREAMINGLEVELSAVE_API UStreamingLevelSaveLibrary : public UBlueprintFunctionLibrary
 {
 	GENERATED_BODY()
-	
+
 public:
 	static bool IsSafePathSegment(const FString& Value);
 	static FString GetTempFileFolder();
@@ -18,20 +18,21 @@ public:
 
 	static FString MakeSaveGameFolder(FString SaveGameName);
 	static FString MakeSaveGameDir(FString SaveGameName);
-	
+
 	static FString GetLevelName(const FString& PackageName);
 	static FString GetLevelName(const ULevel* Level);
-	
+	static FString GetWorldKey(const UWorld* World);
+
 	/** Check given actor is a runtime actor. */
 	UFUNCTION(BlueprintPure, Category = "Streaming Level Save")
 	static bool IsRuntimeObject(const UObject* InObject);
-	
+
 	/** Check given object should be saved. */
-	static bool IsSaveInterfaceObject(const UObject* Object, FGuid& OutId);
-	
+	static FGuid GetObjectId(const UObject* Object);
+
 	/** Serialize object with default logic. */
 	static FObjectDefaultSaveData GetObjectDefaultSaveData(UObject* Object);
-	
+
 	/** Get associate level by default logic.
 	 * Persistent actor : Actor->GetLevel()
 	 * Runtime actor : GetOverlappedWorldPartitionRuntimeCell2D()
@@ -69,10 +70,10 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "Streaming Level Save")
 	static bool GetLevelActorData(AActor* Actor, FStreamingLevelActorData& OutData);
-	
+
 	UFUNCTION(BlueprintPure, Category = "Streaming Level Save")
 	static TSoftObjectPtr<UWorld> GetProjectDefaultWorld();
-	
+
 	UFUNCTION(BlueprintPure, Category = "Streaming Level Save")
 	static FString GetProjectDefaultWorldURL();
 };

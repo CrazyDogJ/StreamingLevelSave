@@ -3,10 +3,10 @@
 #include "StreamingLevelSaveComponent.h"
 
 #include "StreamingLevelSaveLibrary.h"
-#include "StreamingLevelSaveSubsystem.h"
+#include "StreamingLevelSaveWorldSubsystem.h"
 
 #define LIBRARY UStreamingLevelSaveLibrary
-#define SUBSYSTEM UStreamingLevelSaveSubsystem
+#define SUBSYSTEM UStreamingLevelSaveWorldSubsystem
 
 UStreamingLevelSaveComponent::UStreamingLevelSaveComponent()
 {
@@ -16,7 +16,7 @@ UStreamingLevelSaveComponent::UStreamingLevelSaveComponent()
 SUBSYSTEM* UStreamingLevelSaveComponent::GetSubsystem() const
 {
 	// 修复：退出世界期间不再假定 GameInstance 存在。
-	return UGameInstance::GetSubsystem<SUBSYSTEM>(GetWorld() ? GetWorld()->GetGameInstance() : nullptr);
+	return UWorld::GetSubsystem<SUBSYSTEM>(GetWorld());
 }
 
 void UStreamingLevelSaveComponent::BeginPlay()

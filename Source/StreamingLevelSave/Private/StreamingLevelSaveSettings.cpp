@@ -3,6 +3,8 @@
 
 #include "StreamingLevelSaveSettings.h"
 
+#include "StreamingLevelSaveClassDefResolver.h"
+
 bool UStreamingLevelSaveSettings::GetEnableSaveLoad()
 {
 	if (const auto Settings = GetDefault<UStreamingLevelSaveSettings>())
@@ -41,4 +43,14 @@ FString UStreamingLevelSaveSettings::GetTempFileFolder()
 	}
 	
 	return "TempLevels";
+}
+
+const UStreamingLevelSaveClassDefResolver* UStreamingLevelSaveSettings::GetResolverCDO() const
+{
+	if (const auto LoadedClass = ProjectClassDefinitionResolver.LoadSynchronous())
+	{
+		return Cast<UStreamingLevelSaveClassDefResolver>(LoadedClass->GetDefaultObject());
+	}
+	
+	return nullptr;
 }

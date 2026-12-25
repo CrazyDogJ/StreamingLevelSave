@@ -4,6 +4,7 @@
 #include "StreamingLevelSaveSettings.h"
 #include "StreamingLevelSaveFiles.h"
 #include "StreamingLevelSaveSubsystem.h"
+#include "StreamingLevelSaveWorldSubsystem.h"
 #include "WorldPartition/ActorInstanceGuids.h"
 #include "WorldPartition/WorldPartitionRuntimeCell.h"
 #include "Misc/PackageName.h"
@@ -50,23 +51,20 @@ FString UStreamingLevelSaveLibrary::GetLevelName(const FString& PackageName)
 	return FPackageName::GetShortName(UWorld::RemovePIEPrefix(PackageName));
 }
 
+FString UStreamingLevelSaveLibrary::GetWorldKey(const UWorld* World)
+{
+	if (!World) return {};
+	const FString Package = UWorld::RemovePIEPrefix(World->GetOutermost()->GetName());
+	return TEXT("World_") + FGuid::NewDeterministicGuid(Package).ToString();
+}
+
 FString UStreamingLevelSaveLibrary::GetLevelName(const ULevel* Level)
 {
-	if (!Level) return FString();
-	
-	if (const auto OuterMost = Level->GetOutermost())
-	{
-		const UWorld* World = Level->GetWorld();
-		const FString WorldPackage = World ? UWorld::RemovePIEPrefix(World->GetOutermost()->GetName()) : FString();
-		FString Identity = UWorld::RemovePIEPrefix(OuterMost->GetName());
-		if (const auto* Cell = Cast<UWorldPartitionRuntimeCell>(Level->GetWorldPartitionRuntimeCell()); Cell && Cell->GetGuid().IsValid())
-		{
-			Identity = Cell->GetGuid().ToString() + FActorInstanceGuid::GetLevelInstanceGuid(const_cast<ULevel*>(Level)).ToString();
-		}
-		return FGuid::NewDeterministicGuid(WorldPackage + TEXT("|") + Identity).ToString();
-	}
-
-	return FString();
+	if (!Level) return {};
+	FString Id = UWorld::RemovePIEPrefix(Level->GetOutermost()->GetName());
+	if (const auto* Cell = Cast<UWorldPartitionRuntimeCell>(Level->GetWorldPartitionRuntimeCell()); Cell && Cell->GetGuid().IsValid())
+		Id = Cell->GetGuid().ToString() + FActorInstanceGuid::GetLevelInstanceGuid(const_cast<ULevel*>(Level)).ToString();
+	return TEXT("Cell_") + FGuid::NewDeterministicGuid(GetWorldKey(Level->GetWorld()) + TEXT("|") + Id).ToString();
 }
 
 bool UStreamingLevelSaveLibrary::IsRuntimeObject(const UObject* InObject)
@@ -78,25 +76,19 @@ bool UStreamingLevelSaveLibrary::IsRuntimeObject(const UObject* InObject)
 	{
 		return Comp->GetOwner() && !Comp->GetOwner()->HasAnyFlags(RF_WasLoaded);
 	}
-	
+
 	return !InObject->HasAnyFlags(RF_WasLoaded);
 }
 
-bool UStreamingLevelSaveLibrary::IsSaveInterfaceObject(const UObject* Object, FGuid& OutId)
+FGuid UStreamingLevelSaveLibrary::GetObjectId(const UObject* Object)
 {
-	OutId.Invalidate();
-	if (!IsValid(Object)) return false;
-
+	if (!IsValid(Object)) return {};
 	if (Object->Implements<UStreamingLevelSaveInterface>())
 	{
-		// Check id if not runtime object.
-		OutId = IStreamingLevelSaveInterface::Execute_GetIdentityGuid(Object);
-		if (!OutId.IsValid())
-			UE_LOG(LogTemp, Warning, TEXT("StreamingLevelSave: invalid identity on %s"), *Object->GetPathName());
-		return OutId.IsValid();
+		const FGuid Custom = IStreamingLevelSaveInterface::Execute_GetIdentityGuid(Object);
+		if (Custom.IsValid()) return Custom;
 	}
-	
-	return false;
+	return GetIdentityGuidInternal(Object);
 }
 
 FObjectDefaultSaveData UStreamingLevelSaveLibrary::GetObjectDefaultSaveData(UObject* Object)
@@ -129,10 +121,11 @@ FGuid UStreamingLevelSaveLibrary::GetIdentityGuidInternal(const UObject* Object)
 	if (IsRuntimeObject(Actor))
 		return FGuid::NewDeterministicGuid(Component ? Component->GetPathName(Actor) : Actor->GetName());
 
-	const FGuid PlacedId = FActorInstanceGuid::GetActorInstanceGuid(*Actor);
+	auto* Registry = UWorld::GetSubsystem<UStreamingLevelSaveWorldSubsystem>(Actor->GetWorld());
+	const FGuid PlacedId = Registry ? Registry->InstanceGuid(Actor) : FActorInstanceGuid::GetActorInstanceGuid(*Actor);
 	if (PlacedId.IsValid())
 		return Component ? FGuid::NewDeterministicGuid(PlacedId.ToString() + TEXT("/") + Component->GetPathName(Actor)) : PlacedId;
-	return FGuid::NewDeterministicGuid(GetLevelName(Actor->GetLevel()) + TEXT("/") + Object->GetPathName(Actor->GetLevel()));
+	return {}; // Never silently use an unstable runtime package as a placed actor ID.
 }
 
 FInstancedStruct UStreamingLevelSaveLibrary::GetSaveDataInternal(UObject* Object)
@@ -148,7 +141,8 @@ void UStreamingLevelSaveLibrary::LoadSaveDataInternal(UObject* Object, const FIn
 		DefaultSaveData->LoadSaveData(Object);
 	}
 
-	IStreamingLevelSaveInterface::Execute_PostLoadSaveData(Object);
+	if (IsValid(Object) && Object->Implements<UStreamingLevelSaveInterface>())
+		IStreamingLevelSaveInterface::Execute_PostLoadSaveData(Object);
 }
 
 ULevel* UStreamingLevelSaveLibrary::GetAssociateLevelInternal(UObject* Object)
@@ -157,7 +151,7 @@ ULevel* UStreamingLevelSaveLibrary::GetAssociateLevelInternal(UObject* Object)
 	{
 		return GetAssociateLevelDefault(Actor);
 	}
-	
+
 	if (const auto Comp = Cast<UActorComponent>(Object))
 	{
 		return GetAssociateLevelDefault(Comp->GetOwner());
@@ -198,8 +192,9 @@ bool UStreamingLevelSaveLibrary::DeleteSaveGame(const FString SaveGameName, cons
 bool UStreamingLevelSaveLibrary::GetLevelActorData(AActor* Actor, FStreamingLevelActorData& OutData)
 {
 	OutData = {};
-	if (!IsSaveInterfaceObject(Actor, OutData.ActorGuid)) return false;
-	OutData.LevelName = GetLevelName(GetAssociateLevelDefault(Actor));
+	if (!IsValid(Actor) || IsRuntimeObject(Actor)) return false;
+	OutData.ActorGuid = GetObjectId(Actor);
+	OutData.LevelName = GetWorldKey(Actor->GetWorld());
 	return OutData.IsValid();
 }
 

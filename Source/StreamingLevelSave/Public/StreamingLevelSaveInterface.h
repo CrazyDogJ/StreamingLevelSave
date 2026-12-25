@@ -37,7 +37,31 @@ struct STREAMINGLEVELSAVE_API FObjectDefaultSaveData
 	TArray<uint8> Data;
 };
 
-// This class does not need to be modified.
+USTRUCT()
+struct FStreamingSaveField
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	FName Name;
+	UPROPERTY()
+	FString Type;
+	UPROPERTY()
+	TArray<uint8> Bytes;
+};
+
+// Default deltas and custom structs have distinct payload types.
+USTRUCT()
+struct FStreamingSaveDelta
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	TArray<FStreamingSaveField> Properties;
+	UPROPERTY()
+	TArray<FStreamingSavedReference> References;
+};
+
 UINTERFACE(BlueprintType)
 class UStreamingLevelSaveInterface : public UInterface
 {
@@ -53,7 +77,8 @@ public:
 	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Streaming Level Save")
 	FGuid GetIdentityGuid() const;
 	virtual FGuid GetIdentityGuid_Implementation() const;
-	
+
+	/** Return a valid struct only for custom persistence. An empty result selects automatic SaveGame deltas. */
 	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Streaming Level Save")
 	FInstancedStruct GetSaveData();
 	virtual FInstancedStruct GetSaveData_Implementation();
@@ -71,7 +96,7 @@ public:
 	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Streaming Level Save")
 	void PostLoadSaveData();
 	virtual void PostLoadSaveData_Implementation() {}
-	
+
 	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, Category = "Streaming Level Save")
 	ULevel* GetAssociateLevel();
 	virtual ULevel* GetAssociateLevel_Implementation();

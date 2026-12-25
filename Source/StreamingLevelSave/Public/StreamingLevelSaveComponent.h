@@ -6,7 +6,7 @@
 #include "Components/ActorComponent.h"
 #include "StreamingLevelSaveComponent.generated.h"
 
-class UStreamingLevelSaveSubsystem;
+class UStreamingLevelSaveWorldSubsystem;
 
 UCLASS(ClassGroup=(Custom), meta=(BlueprintSpawnableComponent))
 class STREAMINGLEVELSAVE_API UStreamingLevelSaveComponent : public UActorComponent
@@ -18,12 +18,6 @@ public:
 
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Streaming Level Save")
 	bool bSave = true;
-	
-	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Streaming Level Save")
-	bool bTickCheckCell = false;
-
-	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Streaming Level Save", meta=(DeprecatedProperty, DeprecationMessage="Cell tracking uses position changes, including teleports."))
-	float VelocityThreshold = 0.1f;
 
 	/** Optional disambiguation when more than one spatial cell contains this actor. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Streaming Level Save")
@@ -34,8 +28,8 @@ public:
 	FGuid InstanceId;
 
 protected:
-	UStreamingLevelSaveSubsystem* GetSubsystem() const;
-	
+	UStreamingLevelSaveWorldSubsystem* GetSubsystem() const;
+
 	virtual void BeginPlay() override;
-	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;	
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 };
