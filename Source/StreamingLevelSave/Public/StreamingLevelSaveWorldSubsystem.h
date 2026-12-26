@@ -30,11 +30,8 @@ public:
 	void CaptureReferences(UObject* Source, TArray<FStreamingSavedReference>& Result) const;
 	void RestoreReferences(UObject* Source, const TArray<FStreamingSavedReference>& Links);
 
-	/** Available during deferred construction and the wait for a nearby player. */
-	UFUNCTION(BlueprintPure, Category="Streaming Level Save")
-	bool IsPhysicsRestorePending(AActor* Actor) const;
-
 private:
+	friend class UStreamingLevelSaveComponent;
 	friend class UStreamingLevelSaveSubsystem;
 	friend class UStreamingLevelSaveLibrary;
 	TMap<TWeakObjectPtr<const AActor>, FGuid> InstanceGuids;
@@ -92,33 +89,52 @@ private:
 	TMap<FGuid, TWeakObjectPtr<AActor>> LiveActors;
 	TMap<TWeakObjectPtr<AActor>, FGuid> ActorIds;
 	TMap<AActor*, const FStreamingLevelSaveRuntimeData*> PendingRestore;
-	using FGroups = TMultiMap<const ULevel*, UStreamingLevelSaveComponent*>;
-	void RefreshAssignments(FGroups& Groups);
+	struct FAssignment
+	{
+		UStreamingLevelSaveComponent* Marker;
+		bool bUseCheckpoint;
+	};
+	using FGroups = TMultiMap<const ULevel*, FAssignment>;
+	void RefreshAssignments(FGroups& Groups, const ULevel* Removing);
 	const ULevel* ResolveLevel(const AActor* Actor, const UStreamingLevelSaveComponent* Component, const ULevel* Previous) const;
 	bool StoreRuntimeActor(UStreamingLevelSaveComponent* Marker, FStreamingLevelSaveRuntimeData& Data);
 	void RestoreRuntimeActors(const ULevel* Level, FStreamingLevelSaveData& Data);
 	void ApplyRuntimeData(AActor* Actor, const FStreamingLevelSaveRuntimeData& Data);
 
-	struct FPendingPhysics
+	struct FRecovery
 	{
-		FVector Velocity;
-		FVector AngularVelocity;
-		bool bAwake;
+		TWeakObjectPtr<UStreamingLevelSaveComponent> Marker;
+		FTransform Spawn;
+		FStreamingPhysicsCheckpoint Checkpoint;
+		double RetryAfter = 0.;
+		bool bInitialized = false;
 	};
-	TMap<TWeakObjectPtr<AActor>, FPendingPhysics> Waiting;
-	FTimerHandle PhysicsTimer;
-	void ActivateNearby();
+	TMap<TWeakObjectPtr<AActor>, FRecovery> Recovery;
+	FTimerHandle RecoveryTimer;
+	void TrackItem(UStreamingLevelSaveComponent* Marker);
+	void SampleItems();
+	bool RecoverPhysicsActor(AActor* Actor);
 	void RestorePhysics(AActor* Actor, const FStreamingLevelSaveRuntimeData& Data);
+
+	enum class ECellQuery { Owner, Nearest, Checkpoint };
+	const ULevel* FindCell(const FVector& Position, const UStreamingLevelSaveComponent* Marker, ECellQuery Query) const;
+	mutable bool bBoundsDirty = true;
+	void UpdateCellBounds() const;
+
 	struct FSpatialCell
 	{
 		FString Key;
 		FName Grid;
 		TArray<FName> Layers;
 		FBox Bounds;
+		FBox ContentBounds;
+		mutable FBox DynamicBounds;
 		FTransform Transform;
 		bool bIs2D = true;
+		const FBox& OriginalHeight() const { return bIs2D ? ContentBounds : Bounds; }
 	};
 	TMap<const ULevel*, FSpatialCell> SpatialCells;
+	bool FindLanding(const FSpatialCell& Cell, AActor* Actor, const FTransform& Pose, FTransform& Out) const;
 	struct FSpatialIndexEntry
 	{
 		const ULevel* Level;

@@ -9,6 +9,14 @@
 
 class UStreamingLevelSaveClassDefResolver;
 
+UENUM()
+enum class EStreamingLevelSaveBoundsMode : uint8
+{
+	Auto UMETA(DisplayName="Auto (follow cell)"),
+	Force2D UMETA(DisplayName="2D (XY only)"),
+	Force3D UMETA(DisplayName="3D (XYZ)")
+};
+
 UCLASS(Config = StreamingLevelSave, DefaultConfig)
 class STREAMINGLEVELSAVE_API UStreamingLevelSaveSettings : public UObject
 {
@@ -42,12 +50,13 @@ public:
 	UPROPERTY(Config, EditAnywhere)
 	TSoftObjectPtr<UWorld> DefaultOpenWorldLevel = nullptr;
 
-	/** World-space distance in cm to any player. Zero disables deferred activation. */
-	UPROPERTY(Config, EditAnywhere, Category="Physics", meta=(ClampMin="0", Units="cm"))
-	float PhysicsActivationRadius = 8000.f;
+	/** Assign runtime actors by the center of their colliding components. Auto follows the cell's dimensionality. */
+	UPROPERTY(Config, EditAnywhere, Category="Runtime Actors", meta=(DisplayName="Runtime Cell Bounds Mode"))
+	EStreamingLevelSaveBoundsMode RuntimeCellBoundsMode = EStreamingLevelSaveBoundsMode::Auto;
 
-	UPROPERTY(Config, EditAnywhere, Category="Physics", meta=(ClampMin="0.05", Units="s"))
-	float PhysicsActivationInterval = 0.25f;
+	/** Expand both the top and bottom of 3D cells by this distance. Does not affect World Partition streaming. */
+	UPROPERTY(Config, EditAnywhere, Category="Runtime Actors", meta=(DisplayName="Runtime Cell Z Offset", ClampMin="0", Units="cm"))
+	float RuntimeCellZOffset = 0.f;
 
 	/** Class mapping for resolver. */
 	UPROPERTY(Config, EditAnywhere)

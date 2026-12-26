@@ -67,6 +67,13 @@ FString UStreamingLevelSaveLibrary::GetLevelName(const ULevel* Level)
 	return TEXT("Cell_") + FGuid::NewDeterministicGuid(GetWorldKey(Level->GetWorld()) + TEXT("|") + Id).ToString();
 }
 
+bool UStreamingLevelSaveLibrary::RecoverPhysicsActor(AActor* Actor)
+{
+	if (!IsValid(Actor) || !Actor->HasAuthority()) return false;
+	auto* Registry = UWorld::GetSubsystem<UStreamingLevelSaveWorldSubsystem>(Actor->GetWorld());
+	return Registry && Registry->RecoverPhysicsActor(Actor);
+}
+
 bool UStreamingLevelSaveLibrary::IsRuntimeObject(const UObject* InObject)
 {
 	// 修复：空对象或已脱离所有者的组件没有运行时分类。

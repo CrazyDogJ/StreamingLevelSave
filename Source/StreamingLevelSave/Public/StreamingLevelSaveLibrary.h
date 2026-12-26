@@ -27,6 +27,11 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Streaming Level Save")
 	static bool IsRuntimeObject(const UObject* InObject);
 
+	/** Call before the parent FellOutOfWorld. True means the body was relocated to a clear surface and put to sleep.
+	 * False leaves normal fallback handling to the caller. Requires Track Safe Location. */
+	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category="Streaming Level Save|Physics", meta=(DefaultToSelf="Actor"))
+	static bool RecoverPhysicsActor(AActor* Actor);
+
 	/** Check given object should be saved. */
 	static FGuid GetObjectId(const UObject* Object);
 

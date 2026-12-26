@@ -1,15 +1,13 @@
 #include "StreamingLevelSaveClassDefResolver.h"
 #include "StreamingLevelSaveSubsystem.h"
 #include "StreamingLevelSaveWorldSubsystem.h"
-#include "WorldPartition/WorldPartitionSubsystem.h"
-#include "WorldPartition/WorldPartitionStreamingSource.h"
-#include "GameFramework/PlayerController.h"
 #include "TimerManager.h"
 #include "StreamingLevelSaveInterface.h"
 #include "StreamingLevelSaveSettings.h"
 #include "Components/PrimitiveComponent.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/MovementComponent.h"
+#include "GameFramework/WorldSettings.h"
 #include "WorldPartition/WorldPartition.h"
 #include "WorldPartition/WorldPartitionRuntimeCell.h"
 #include "Algo/BinarySearch.h"
@@ -30,7 +28,49 @@ const ULevel* FRegistry::ResolveLevel(const AActor* Actor, const UStreamingLevel
 		if (Previous && Visible.Contains(Previous)) return Previous;
 	}
 
-	const FVector Position = Actor->GetActorLocation();
+	// Ignore non-colliding visuals and independent child actors. A scene root
+	// may be an authored pivot well outside the simulated object.
+	const FBox Collision = Actor->GetComponentsBoundingBox(false, false);
+	const FVector Position = Collision.IsValid ? Collision.GetCenter() : Actor->GetActorLocation();
+	const auto Query = Component && Component->bSave && Component->bAffectCellBounds ? ECellQuery::Nearest : ECellQuery::Owner;
+	const auto* Level = FindCell(Position, Component, Query);
+	return Level ? Level : World->PersistentLevel;
+}
+
+void FRegistry::UpdateCellBounds() const
+{
+	if (!bBoundsDirty) return;
+	bBoundsDirty = false;
+	for (const auto& Pair : SpatialCells)
+	{
+		const auto& Cell = Pair.Value;
+		Cell.DynamicBounds = Cell.Bounds;
+		Cell.DynamicBounds.Min.Z = Cell.OriginalHeight().Min.Z;
+		Cell.DynamicBounds.Max.Z = Cell.OriginalHeight().Max.Z;
+	}
+	// Contributors only consult the original bounds. Iteration order cannot change the result.
+	for (const auto Weak : RuntimeComponents)
+	{
+		const auto* Marker = Weak.Get();
+		if (!Marker || !Marker->bAffectCellBounds || !Marker->bSave || !IsValid(Marker->GetOwner())) continue;
+		const FBox Box = Marker->GetOwner()->GetComponentsBoundingBox(false, false);
+		if (!Box.IsValid) continue;
+		const auto* Level = FindCell(Box.GetCenter(), Marker, ECellQuery::Nearest);
+		if (!Level) continue;
+		const auto& Cell = SpatialCells.FindChecked(Level);
+		const FBox Local = Box.InverseTransformBy(Cell.Transform);
+		Cell.DynamicBounds.Min.Z = FMath::Min(Cell.DynamicBounds.Min.Z, Local.Min.Z);
+		Cell.DynamicBounds.Max.Z = FMath::Max(Cell.DynamicBounds.Max.Z, Local.Max.Z);
+	}
+}
+
+const ULevel* FRegistry::FindCell(const FVector& Position, const UStreamingLevelSaveComponent* Component, ECellQuery Query) const
+{
+	if (Query != ECellQuery::Nearest) UpdateCellBounds();
+	const auto* World = GetWorld();
+	const auto* Settings = GetDefault<UStreamingLevelSaveSettings>();
+	const auto Mode = Settings->RuntimeCellBoundsMode;
+	const double ZOffset = FMath::Max(0.f, Settings->RuntimeCellZOffset);
 	const ULevel* Best = nullptr;
 	double BestHeight = TNumericLimits<double>::Max(), BestArea = TNumericLimits<double>::Max();
 	bool bBestUpperEdge = true;
@@ -43,7 +83,8 @@ const ULevel* FRegistry::ResolveLevel(const AActor* Actor, const UStreamingLevel
 			const auto& Cell = Pair.Value;
 			if (!Cell.Bounds.IsValid) continue;
 			const FBox WorldBounds = Cell.Bounds.TransformBy(Cell.Transform);
-			const bool bUnboundedX = Cell.bIs2D && !FMath::IsNearlyZero(Cell.Transform.GetUnitAxis(EAxis::Z).X);
+			// A tilted cell's local Z can affect world X. Keep this index independent of mode and padding.
+			const bool bUnboundedX = !FMath::IsNearlyZero(Cell.Transform.GetUnitAxis(EAxis::Z).X);
 			SpatialIndex.Add({Pair.Key, bUnboundedX ? -TNumericLimits<double>::Max() : WorldBounds.Min.X,
 				bUnboundedX ? TNumericLimits<double>::Max() : WorldBounds.Max.X, 0.});
 		}
@@ -63,13 +104,20 @@ const ULevel* FRegistry::ResolveLevel(const AActor* Actor, const UStreamingLevel
 			(!Component->PreferredDataLayer.IsNone() && !Cell.Layers.Contains(Component->PreferredDataLayer))))) continue;
 		const FVector Local = Cell.Transform.InverseTransformPosition(Position);
 		const FBox& Box = Cell.Bounds;
-		if (!Box.IsValid || !Box.IsInsideOrOnXY(Local) || (!Cell.bIs2D && (Local.Z < Box.Min.Z || Local.Z > Box.Max.Z))) continue;
-		const double Height = FMath::Max3(0., Box.Min.Z - Local.Z, Local.Z - Box.Max.Z);
+		if (!Box.IsValid || !Box.IsInsideOrOnXY(Local)) continue;
+		const bool bUseZ = Query == ECellQuery::Checkpoint || Mode == EStreamingLevelSaveBoundsMode::Force3D ||
+			(Mode == EStreamingLevelSaveBoundsMode::Auto && !Cell.bIs2D);
+		if (Query != ECellQuery::Nearest && bUseZ &&
+			(Local.Z < Cell.DynamicBounds.Min.Z - ZOffset || Local.Z > Cell.DynamicBounds.Max.Z + ZOffset)) continue;
+		// Dynamic bounds decide eligibility. Always rank using the original vertical interval.
+		const FBox& ZBounds = Cell.OriginalHeight();
+		const double Height = FMath::Max3(0., ZBounds.Min.Z - Local.Z, Local.Z - ZBounds.Max.Z);
 		const FVector Size = Box.GetSize();
 		const double Area = Size.X * Size.Y;
-		const bool bUpperEdge = Local.X == Box.Max.X || Local.Y == Box.Max.Y || (!Cell.bIs2D && Local.Z == Box.Max.Z);
-		if (!Best || bUpperEdge < bBestUpperEdge || (bUpperEdge == bBestUpperEdge &&
-			(Height < BestHeight || (Height == BestHeight && (Area < BestArea || (Area == BestArea && Cell.Key < BestKey))))))
+		const bool bUpperEdge = Local.X == Box.Max.X || Local.Y == Box.Max.Y || (bUseZ && Local.Z == ZBounds.Max.Z);
+		// A matching unexpanded cell wins over one reached only by Z padding.
+		if (!Best || Height < BestHeight || (Height == BestHeight &&
+			(bUpperEdge < bBestUpperEdge || (bUpperEdge == bBestUpperEdge && (Area < BestArea || (Area == BestArea && Cell.Key < BestKey))))))
 		{
 			Best = Candidate;
 			BestHeight = Height;
@@ -78,8 +126,7 @@ const ULevel* FRegistry::ResolveLevel(const AActor* Actor, const UStreamingLevel
 			bBestUpperEdge = bUpperEdge;
 		}
 	}
-	// The persistent level owns actors temporarily outside all loaded spatial cells.
-	return Best ? Best : World->PersistentLevel;
+	return Best;
 }
 
 const ULevel* FRegistry::GetRuntimeLevel(const AActor* Actor) const
@@ -98,10 +145,15 @@ void FRegistry::RegisterRuntimeComponent(UStreamingLevelSaveComponent* Component
 	if (!Id.IsValid()) Id = FGuid::NewGuid();
 	Component->InstanceId = Id;
 	LiveActors.Add(Id, Owner);
+	if (Component->bAffectCellBounds) bBoundsDirty = true;
+	TrackItem(Component);
 	if (const auto* Data = PendingRestore.FindRef(Owner))
 	{
 		Component->PreferredRuntimeGrid = Data->PreferredRuntimeGrid;
 		Component->PreferredDataLayer = Data->PreferredDataLayer;
+		if (auto* State = Recovery.Find(Owner))
+			if (const auto* Point = Data->PhysicsCheckpoint.GetPtr<FStreamingPhysicsCheckpoint>())
+				State->Checkpoint = *Point;
 		ApplyRuntimeData(Owner, *Data);
 		PendingRestore.Remove(Owner);
 	}
@@ -110,18 +162,23 @@ void FRegistry::RegisterRuntimeComponent(UStreamingLevelSaveComponent* Component
 void FRegistry::UnregisterRuntimeComponent(UStreamingLevelSaveComponent* Component)
 {
 	if (!RuntimeComponents.Remove(Component)) return;
+	if (Component->bAffectCellBounds) bBoundsDirty = true;
 	AActor* Owner = Component->GetOwner();
 	if (!Owner) return;
 	TInlineComponentArray<UStreamingLevelSaveComponent*> Components(Owner);
 	for (auto* Other : Components) if (RuntimeComponents.Contains(Other)) return;
-	Waiting.Remove(Owner);
+	Recovery.Remove(Owner);
 	if (const auto* Id = ActorIds.Find(Owner)) LiveActors.Remove(*Id);
 	ActorIds.Remove(Owner);
 	Locations.Remove(Owner);
 }
 
-void FRegistry::RefreshAssignments(FGroups& Groups)
+void FRegistry::RefreshAssignments(FGroups& Groups, const ULevel* Removing)
 {
+	// Include the latest collision, even if a construction script changed a mesh without notifying us.
+	bBoundsDirty = true;
+	UpdateCellBounds();
+	const auto* Departing = SpatialCells.Find(Removing);
 	TMap<AActor*, UStreamingLevelSaveComponent*> Owners;
 	for (const auto Weak : RuntimeComponents.Array())
 	{
@@ -145,7 +202,17 @@ void FRegistry::RefreshAssignments(FGroups& Groups)
 		if (!IsValid(Actor) || !IsValid(Component)) continue;
 		auto& Current = Locations.FindOrAdd(Actor);
 		Current = Level;
-		if (Level) Groups.Add(Level, Component);
+		// Never take an item back from another visible cell. Commit the fallback only on unload.
+		if (Departing && Level == GetWorld()->PersistentLevel && Component->bSave && Component->bTrackSafeLocation)
+		{
+			const auto* State = Recovery.Find(Actor);
+			if (State && State->Checkpoint.CellKey == Departing->Key)
+			{
+				Groups.Add(Removing, FAssignment{Component, true});
+				continue;
+			}
+		}
+		if (Level) Groups.Add(Level, FAssignment{Component, false});
 	}
 }
 
@@ -188,18 +255,13 @@ bool FRegistry::StoreRuntimeActor(UStreamingLevelSaveComponent* Marker, FStreami
 	Data.SavedName = Actor->GetFName();
 	Data.ActorTransform = Actor->GetActorTransform();
 	Data.ActorVelocity = Actor->GetVelocity();
+	if (Marker->bTrackSafeLocation)
+		if (const auto* State = Recovery.Find(Actor); State && !State->Checkpoint.CellKey.IsEmpty())
+			Data.PhysicsCheckpoint = FInstancedStruct::Make<FStreamingPhysicsCheckpoint>(State->Checkpoint);
 	if (auto* Root = Cast<UPrimitiveComponent>(Actor->GetRootComponent()))
 	{
 		Data.bHasPhysicsState = true;
 		Data.bSimulatingPhysics = Root->IsSimulatingPhysics();
-		if (const auto* Pending = Waiting.Find(Actor))
-		{
-			Data.bSimulatingPhysics = true;
-			Data.ActorVelocity = Pending->Velocity;
-			Data.AngularVelocity = Pending->AngularVelocity;
-			Data.bRigidBodyAwake = Pending->bAwake;
-			return true;
-		}
 		if (!Data.bSimulatingPhysics) return true;
 		Data.bRigidBodyAwake = Root->IsAnyRigidBodyAwake();
 		Data.AngularVelocity = Root->GetPhysicsAngularVelocityInDegrees();
@@ -211,7 +273,6 @@ void FRegistry::ApplyRuntimeData(AActor* Actor, const FStreamingLevelSaveRuntime
 {
 	RestoreComponents(Actor, Data.Components);
 	if (IsValid(Actor)) RestoreObject(Actor, &Data.AdditionalData);
-	if (IsValid(Actor)) RestorePhysics(Actor, Data);
 }
 
 void FRegistry::RestorePhysics(AActor* Actor, const FStreamingLevelSaveRuntimeData& Data)
@@ -219,16 +280,13 @@ void FRegistry::RestorePhysics(AActor* Actor, const FStreamingLevelSaveRuntimeDa
 	auto* Root = Cast<UPrimitiveComponent>(Actor->GetRootComponent());
 	if (Root && Data.bHasPhysicsState)
 	{
-		// Some constructors and custom load handlers enable simulation. Enforce
-		// the hold after initialization as well as before finishing the spawn.
-		if (Root->IsSimulatingPhysics()) Root->SetSimulatePhysics(false);
-		if (Data.bSimulatingPhysics)
+		if (Root->IsSimulatingPhysics() != Data.bSimulatingPhysics) Root->SetSimulatePhysics(Data.bSimulatingPhysics);
+		if (Data.bSimulatingPhysics && Root->IsSimulatingPhysics())
 		{
-			Waiting.Add(Actor, { Data.ActorVelocity, Data.AngularVelocity, Data.bRigidBodyAwake });
-			auto& Timers = GetWorld()->GetTimerManager();
-			if (!Timers.IsTimerActive(PhysicsTimer))
-				Timers.SetTimer(PhysicsTimer, this, &ThisClass::ActivateNearby,
-					FMath::Max(0.05f, GetDefault<UStreamingLevelSaveSettings>()->PhysicsActivationInterval), true);
+			Root->SetPhysicsLinearVelocity(Data.ActorVelocity);
+			Root->SetPhysicsAngularVelocityInDegrees(Data.AngularVelocity);
+			if (Data.bRigidBodyAwake) Root->WakeAllRigidBodies();
+			else Root->PutAllRigidBodiesToSleep();
 			return;
 		}
 	}
@@ -240,49 +298,150 @@ void FRegistry::RestorePhysics(AActor* Actor, const FStreamingLevelSaveRuntimeDa
 	else if (auto* Scene = Actor->GetRootComponent()) Scene->ComponentVelocity = Data.ActorVelocity;
 }
 
-bool FRegistry::IsPhysicsRestorePending(AActor* Actor) const
+void FRegistry::TrackItem(UStreamingLevelSaveComponent* Marker)
 {
-	const auto* Entry = PendingRestore.FindRef(Actor);
-	return Waiting.Contains(Actor) || (Entry && Entry->bSimulatingPhysics);
+	AActor* Actor = Marker->GetOwner();
+	if (!Marker->bTrackSafeLocation)
+	{
+		if (auto* State = Recovery.Find(Actor); State && State->Marker == Marker) Recovery.Remove(Actor);
+		return;
+	}
+	auto& State = Recovery.FindOrAdd(Actor);
+	if (State.Marker != Marker)
+	{
+		State.Marker = Marker;
+		State.Spawn = Actor->GetActorTransform();
+	}
+	auto& Timers = GetWorld()->GetTimerManager();
+	if (!Timers.IsTimerActive(RecoveryTimer))
+	{
+		FTimerManagerTimerParameters Params;
+		Params.bLoop = Params.bMaxOncePerFrame = true;
+		Params.FirstDelay = 0.f;
+		Timers.SetTimer(RecoveryTimer, this, &ThisClass::SampleItems, 0.5f, Params);
+	}
 }
 
-void FRegistry::ActivateNearby()
+void FRegistry::SampleItems()
 {
-	UWorld* World = GetWorld();
-	const double Radius = GetDefault<UStreamingLevelSaveSettings>()->PhysicsActivationRadius;
-	TArray<FVector, TInlineAllocator<4>> Players;
-	for (auto It = World->GetPlayerControllerIterator(); It; ++It)
-		if (const auto* Controller = It->Get())
-			if (APawn* Pawn = Controller->GetPawn()) Players.Add(Pawn->GetActorLocation());
-
-	auto* WP = World->GetWorldPartition() ? World->GetSubsystem<UWorldPartitionSubsystem>() : nullptr;
-	TArray<TWeakObjectPtr<AActor>> Candidates;
-	Waiting.GenerateKeyArray(Candidates);
-	for (const auto& Weak : Candidates)
+	const double KillZ = GetWorld()->GetWorldSettings()->KillZ;
+	for (auto It = Recovery.CreateIterator(); It; ++It)
 	{
-		auto* Actor = Weak.Get();
-		auto* Root = Actor ? Cast<UPrimitiveComponent>(Actor->GetRootComponent()) : nullptr;
-		if (!IsValid(Root)) { Waiting.Remove(Weak); continue; }
-		const FVector P = Actor->GetActorLocation();
-		if (Radius > 0 && !Players.ContainsByPredicate([&](const FVector& V){ return FVector::DistSquared(P,V) <= Radius * Radius; })) continue;
-		if (WP && Radius > 0)
+		auto& State = It.Value();
+		auto* Actor = It.Key().Get();
+		auto* Marker = State.Marker.Get();
+		if (!Actor || !Marker || !Marker->bTrackSafeLocation) { It.RemoveCurrent(); continue; }
+		auto* Root = Cast<UPrimitiveComponent>(Actor->GetRootComponent());
+		if (!Marker->bSave || !IsValid(Root) || !Root->IsSimulatingPhysics()) continue;
+		auto& Point = State.Checkpoint;
+		// Wait for the actual mesh and collision. Never move a new item or replace a loaded pose here.
+		if (!State.bInitialized)
 		{
-			FWorldPartitionStreamingQuerySource Query(P);
-			Query.bUseGridLoadingRange = false;
-			Query.Radius = FMath::Max(1.f, float(Root->Bounds.SphereRadius));
-			Query.bIncludeAnyDataLayer = true;
-			if (!WP->IsStreamingCompleted(EWorldPartitionRuntimeCellState::Activated, { Query }, false)) continue;
+			State.bInitialized = true;
+			if (Point.CellKey.IsEmpty())
+			{
+				State.Spawn.SetScale3D(Actor->GetActorScale3D());
+				const FVector Start = Root->CalcBounds(State.Spawn).Origin;
+				if (const auto* Level = FindCell(Start, Marker, ECellQuery::Checkpoint);
+					Level && State.Spawn.GetLocation().Z > KillZ)
+				{
+					Point.Transform = State.Spawn;
+					Point.CellKey = SpatialCells.FindChecked(Level).Key;
+				}
+				else if (const auto* Column = FindCell(Start, Marker, ECellQuery::Nearest))
+				{
+					const auto& Cell = SpatialCells.FindChecked(Column);
+					if (FindLanding(Cell, Actor, State.Spawn, Point.Transform)) Point.CellKey = Cell.Key;
+				}
+			}
 		}
-		if (!Waiting.Contains(Weak)) continue;
-		Root->SetSimulatePhysics(true);
-		FPendingPhysics State;
-		if (!IsValid(Root) || !Root->IsSimulatingPhysics() || !Waiting.RemoveAndCopyValue(Weak, State)) continue;
-		Root->SetPhysicsLinearVelocity(State.Velocity);
-		Root->SetPhysicsAngularVelocityInDegrees(State.AngularVelocity);
-		if (State.bAwake) Root->WakeAllRigidBodies();
-		else Root->PutAllRigidBodiesToSleep();
+		const auto Pose = Actor->GetActorTransform();
+		if (Pose.GetLocation().Z <= KillZ || (!Point.CellKey.IsEmpty() && Point.Transform.Equals(Pose, 0.01))) continue;
+		if (Root->GetPhysicsLinearVelocity().Z < -300.) continue;
+		const FBox Bounds = Actor->GetComponentsBoundingBox(false, false);
+		if (const auto* Level = FindCell(Bounds.IsValid ? Bounds.GetCenter() : Root->Bounds.Origin, Marker, ECellQuery::Checkpoint))
+		{
+			Point.Transform = Pose;
+			Point.CellKey = SpatialCells.FindChecked(Level).Key;
+		}
 	}
-	if (Waiting.IsEmpty()) World->GetTimerManager().ClearTimer(PhysicsTimer);
+	if (Recovery.IsEmpty()) GetWorld()->GetTimerManager().ClearTimer(RecoveryTimer);
+}
+
+bool FRegistry::FindLanding(const FSpatialCell& Cell, AActor* Actor, const FTransform& Pose, FTransform& Out) const
+{
+	auto* Root = CastChecked<UPrimitiveComponent>(Actor->GetRootComponent());
+	const auto Body = Root->CalcBounds(Pose);
+	if (Body.BoxExtent.GetMin() <= UE_SMALL_NUMBER) return false;
+	const FBox Column = Cell.DynamicBounds.TransformBy(Cell.Transform);
+	const double Margin = FMath::Max(0.f, GetDefault<UStreamingLevelSaveSettings>()->RuntimeCellZOffset) + Body.BoxExtent.Z + 1.;
+	const FVector Start(Body.Origin.X, Body.Origin.Y, Column.Max.Z + Margin);
+	const FVector End(Body.Origin.X, Body.Origin.Y, Column.Min.Z - Margin);
+	const auto Shape = FCollisionShape::MakeBox(Body.BoxExtent);
+	const FCollisionQueryParams Params(SCENE_QUERY_STAT(SLSLanding), false, Actor);
+	TArray<FHitResult> Hits;
+	GetWorld()->SweepMultiByObjectType(Hits, Start, End, FQuat::Identity, FCollisionObjectQueryParams::AllObjects, Shape, Params);
+	for (const auto& Hit : Hits)
+	{
+		const auto* Ground = Hit.GetComponent();
+		if (!IsValid(Ground) || Hit.bStartPenetrating || Hit.ImpactNormal.Z < 0.5 || Cast<APawn>(Hit.GetActor()) ||
+			!Ground->IsPhysicsCollisionEnabled() || Ground->IsSimulatingPhysics() ||
+			Ground->GetCollisionResponseToChannel(Root->GetCollisionObjectType()) != ECR_Block ||
+			Root->GetCollisionResponseToChannel(Ground->GetCollisionObjectType()) != ECR_Block) continue;
+		const FVector Center = Hit.Location + FVector::UpVector * 0.5;
+		const FVector Target = Pose.GetLocation() + Center - Body.Origin;
+		if (Target.Z <= GetWorld()->GetWorldSettings()->KillZ ||
+			GetWorld()->OverlapBlockingTestByChannel(Center, FQuat::Identity, Root->GetCollisionObjectType(), Shape,
+				Params, FCollisionResponseParams(Root->GetCollisionResponseToChannels()))) return false;
+		Out = Pose;
+		Out.SetLocation(Target);
+		return true;
+	}
+	return false;
+}
+
+bool FRegistry::RecoverPhysicsActor(AActor* Actor)
+{
+	if (bCapturing || !Ready() || Actor->IsActorBeingDestroyed()) return false;
+	auto* State = Recovery.Find(Actor);
+	const double Now = GetWorld()->GetTimeSeconds();
+	if (!State || Now < State->RetryAfter) return false;
+	auto* Marker = State->Marker.Get();
+	auto* Root = Cast<UPrimitiveComponent>(Actor->GetRootComponent());
+	if (!Marker || !Marker->bSave || !Marker->bTrackSafeLocation || !IsValid(Root) || !Root->IsSimulatingPhysics()) return false;
+
+	UpdateCellBounds();
+	const auto& Point = State->Checkpoint;
+	FTransform Pose = Point.CellKey.IsEmpty() ? State->Spawn : Point.Transform;
+	Pose.SetScale3D(Actor->GetActorScale3D());
+	if (!Pose.IsValid()) return false;
+	const FSpatialCell* Cell = nullptr;
+	if (Point.CellKey.IsEmpty())
+	{
+		if (const auto* Level = FindCell(Root->CalcBounds(Pose).Origin, Marker, ECellQuery::Nearest))
+			Cell = SpatialCells.Find(Level);
+	}
+	else
+	{
+		for (const auto& Pair : SpatialCells)
+			if (Pair.Value.Key == Point.CellKey) { Cell = &Pair.Value; break; }
+	}
+	FTransform Target;
+	if (!Cell || !FindLanding(*Cell, Actor, Pose, Target)) return false;
+	const FString Key = Cell->Key;
+	State->RetryAfter = Now + 2.;
+	// Teleports can fire overlaps and unregister the actor. Do not retain pointers into the registry.
+	if (!Actor->SetActorLocationAndRotation(Target.GetLocation(), Target.GetRotation(), false, nullptr, ETeleportType::TeleportPhysics)
+		&& !Actor->GetActorLocation().Equals(Target.GetLocation())) return false;
+	State = Recovery.Find(Actor);
+	if (!State || !IsValid(Actor) || !IsValid(Root) || Actor->GetRootComponent() != Root) return false;
+	State->Checkpoint.Transform = Target;
+	State->Checkpoint.CellKey = Key;
+	Root->SetPhysicsLinearVelocity(FVector::ZeroVector);
+	Root->SetPhysicsAngularVelocityInDegrees(FVector::ZeroVector);
+	Root->ComponentVelocity = FVector::ZeroVector;
+	Root->PutAllRigidBodiesToSleep();
+	return true;
 }
 
 void FRegistry::RestoreRuntimeActors(const ULevel* Level, FStreamingLevelSaveData& Data)
@@ -330,8 +489,8 @@ void FRegistry::RestoreRuntimeActors(const ULevel* Level, FStreamingLevelSaveDat
 				Marker->RegisterComponent();
 			}
 			if (PendingRestore.Contains(Actor)) RegisterRuntimeComponent(Marker);
-			if (IsValid(Actor) && Waiting.Contains(Actor))
-				if (auto* Root = Cast<UPrimitiveComponent>(Actor->GetRootComponent()); Root && Root->IsSimulatingPhysics()) Root->SetSimulatePhysics(false);
+			// BeginPlay can assign a mesh or change simulation after component registration.
+			if (IsValid(Actor)) RestorePhysics(Actor, Entry);
 		}
 	}
 	if (!Failed.IsEmpty())

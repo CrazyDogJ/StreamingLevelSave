@@ -56,7 +56,7 @@ void FRegistry::Deinitialize()
 	FWorldDelegates::PreLevelRemovedFromWorld.RemoveAll(this);
 	GetWorld()->OnWorldPreBeginPlay.RemoveAll(this);
 	GetWorld()->RemoveOnActorDestroyedHandler(DestructionHandler);
-	GetWorld()->GetTimerManager().ClearTimer(PhysicsTimer);
+	GetWorld()->GetTimerManager().ClearTimer(RecoveryTimer);
 	Visible.Reset();
 	Super::Deinitialize();
 }
@@ -111,10 +111,12 @@ void FRegistry::StartLevel(ULevel* Level, UWorld* World)
 		Entry.Key = Key;
 		Entry.Layers = Cell->GetDataLayers();
 		Entry.Bounds = Cell->GetCellBounds();
+		Entry.ContentBounds = Cell->GetContentBounds().IsValid ? Cell->GetContentBounds() : Entry.Bounds;
 		if (auto* Hash = Cast<UWorldPartitionRuntimeCellDataHashSet>(Cell->RuntimeCellData)) Entry.bIs2D = Hash->bIs2D;
 		Entry.Grid = Cell->RuntimeCellData->GridName;
 		if (const auto* Partition = Cell->GetOuterWorld() ? Cell->GetOuterWorld()->GetWorldPartition() : nullptr) Entry.Transform = Partition->GetInstanceTransform();
 		++Revision;
+		bBoundsDirty = true;
 	}
 	PreparePlaced(Level);
 	RestorePlaced(Level);
@@ -131,7 +133,7 @@ void FRegistry::MarkDestroyed(FGuid Id)
 
 void FRegistry::ActorDestroyed(AActor* Actor)
 {
-	Waiting.Remove(Actor);
+	Recovery.Remove(Actor);
 	PendingRestore.Remove(Actor);
 	FGuid Id;
 	if (ActorIds.RemoveAndCopyValue(Actor, Id)) LiveActors.Remove(Id);
@@ -147,7 +149,7 @@ bool FRegistry::Capture(const ULevel* Removing)
 	if (!Ready() || bCapturing) return false;
 	TGuardValue<bool> Guard(bCapturing, true);
 	FGroups Groups;
-	RefreshAssignments(Groups);
+	RefreshAssignments(Groups, Removing);
 	// UE destroys actors outered to a departing level even if they moved into
 	// another cell. Respawn just those actors under the persistent level.
 	if (Removing)
@@ -155,7 +157,7 @@ bool FRegistry::Capture(const ULevel* Removing)
 		TMap<const ULevel*, FStreamingLevelSaveData> Transfers;
 		for (const auto& Pair : Groups)
 		{
-			auto* Marker = Pair.Value;
+			auto* Marker = Pair.Value.Marker;
 			if (Pair.Key == Removing || !Visible.Contains(Pair.Key) || !IsValid(Marker) || !Marker->bSave) continue;
 			AActor* Actor = Marker->GetOwner();
 			if (IsValid(Actor) && Actor->GetLevel() == Removing &&
@@ -181,11 +183,18 @@ bool FRegistry::Capture(const ULevel* Removing)
 		TArray<TWeakObjectPtr<AActor>> Captured;
 		for (auto It = Groups.CreateConstKeyIterator(Level); It; ++It)
 		{
-			auto* Marker = It.Value();
+			auto* Marker = It.Value().Marker;
 			if (!IsValid(Marker) || !IsValid(Marker->GetOwner()) || !Marker->bSave) continue;
 			AActor* Actor = Marker->GetOwner();
 			FStreamingLevelSaveRuntimeData Entry;
 			if (!StoreRuntimeActor(Marker, Entry)) return false;
+			if (It.Value().bUseCheckpoint)
+			{
+				const auto* Point = Entry.PhysicsCheckpoint.GetPtr<FStreamingPhysicsCheckpoint>();
+				if (!Point) return false;
+				Entry.ActorTransform = Point->Transform;
+				Entry.ActorVelocity = Entry.AngularVelocity = FVector::ZeroVector;
+			}
 			Data.RuntimeActorsSaveDatas.Add(MoveTemp(Entry));
 			Captured.Add(Actor);
 		}
@@ -220,6 +229,7 @@ void FRegistry::RemoveLevel(ULevel* Level, UWorld* World)
 	Visible.Remove(Level);
 	SpatialCells.Remove(Level);
 	++Revision;
+	bBoundsDirty = true;
 }
 
 void FRegistry::ResetProgress()

@@ -31,3 +31,14 @@ void UStreamingLevelSaveComponent::EndPlay(const EEndPlayReason::Type EndPlayRea
 	if (auto* Sub = GetSubsystem()) Sub->UnregisterRuntimeComponent(this);
 	Super::EndPlay(EndPlayReason);
 }
+
+void UStreamingLevelSaveComponent::RefreshCellBounds()
+{
+	if (auto* Sub = GetSubsystem()) Sub->bBoundsDirty = true;
+}
+
+void UStreamingLevelSaveComponent::SetTrackSafeLocation(bool bEnabled)
+{
+	bTrackSafeLocation = bEnabled;
+	if (auto* Sub = GetSubsystem(); Sub && Sub->RuntimeComponents.Contains(this)) Sub->TrackItem(this);
+}

@@ -4,6 +4,18 @@
 #include "StructUtils/InstancedStruct.h"
 #include "StreamingLevelSaveStructs.generated.h"
 
+USTRUCT()
+struct FStreamingPhysicsCheckpoint
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	FTransform Transform;
+
+	UPROPERTY()
+	FString CellKey;
+};
+
 USTRUCT(BlueprintType)
 struct FStreamingLevelSaveRuntimeData
 {
@@ -36,6 +48,9 @@ struct FStreamingLevelSaveRuntimeData
 	bool bHasPhysicsState = false;
 	UPROPERTY()
 	bool bRigidBodyAwake = true;
+	/** Empty unless this actor has a saved cell position. */
+	UPROPERTY()
+	FInstancedStruct PhysicsCheckpoint;
 	UPROPERTY()
 	FName PreferredRuntimeGrid;
 	UPROPERTY()

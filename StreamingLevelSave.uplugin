@@ -1,7 +1,7 @@
 ﻿{
 	"FileVersion": 3,
 	"Version": 2,
-	"VersionName": "2.0",
+	"VersionName": "2.1",
 	"FriendlyName": "StreamingLevelSave",
 	"Description": "SaveGame deltas for placed actors and cell-based persistence for runtime actors.",
 	"Category": "Other",
